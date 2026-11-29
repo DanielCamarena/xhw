@@ -43,9 +43,15 @@ def column(obj, name):
 
 
 def test_recipes_keep_the_registered_identifiers():
-    assert xhw.SpatialRecipe.default().spec_id == EXPECTED_DEFAULT_ID
+    # the default recipe of xHW 0.0.1 (5 % of the domain); the default is now 4 cells
+    five = xhw.MinArea(kind="domain_fraction", value=5.0)
+    before = xhw.SpatialRecipe(input_layer="exceedance", steps=(
+        xhw.RecipeStep.segment(min_area=five), xhw.RecipeStep.persist()))
+    assert before.spec_id == EXPECTED_DEFAULT_ID
+    assert xhw.SpatialRecipe.default().spec_id != EXPECTED_DEFAULT_ID
     tracked = xhw.SpatialRecipe(input_layer="event_membership", steps=(
-        xhw.RecipeStep.segment(), xhw.RecipeStep.track(min_overlap=0.25, max_gap_days=2)))
+        xhw.RecipeStep.segment(min_area=five),
+        xhw.RecipeStep.track(min_overlap=0.25, max_gap_days=2)))
     assert tracked.spec_id == EXPECTED_TRACK_ID
 
 

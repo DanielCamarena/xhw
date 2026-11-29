@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/DanielCamarena/xhw/blob/main/LICENSE)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
-![Version 0.0.1](https://img.shields.io/badge/version-0.0.1-informational.svg)
+![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-informational.svg)
 
 **Detect marine heatwaves (MHW), marine cold spells (MCS) and atmospheric heatwaves
 (AHW) on the grid you already have, then follow them as connected objects that split
@@ -55,7 +55,7 @@ Python 3.11 or newer. From a source checkout:
 python -m venv .venv
 source .venv/bin/activate          # Windows PowerShell: .venv\Scripts\Activate.ps1
 python -m pip install .
-python examples/quickstart.py      # prints "xHW 0.0.1: known 10-day synthetic event detected"
+python examples/quickstart.py      # prints "xHW 0.1.0: known 10-day synthetic event detected"
 ```
 
 | Extra | Adds | Needed for |
@@ -77,7 +77,7 @@ baseline specification and event definition. Here `mhw` is an ordinary Python al
 ```python
 import sys
 sys.path.insert(0, "examples")
-from _data import synthetic_inputs
+from synthetic_data import synthetic_inputs
 import xhw
 
 ds, grid, baseline, mhw = synthetic_inputs()
@@ -89,15 +89,15 @@ mask.check_invariants()
 If a compatible fitted baseline is already prepared, only the final detect call is needed.
 `mhw.to_dict()` and `baseline.to_dict()` expose the scientific choices. The examples'
 `profiles.example_profiles()` also returns MCS, TX90, TN90 and TX+TN configurations;
-these are not new defaults of the installed API. The complete standalone example follows.
+these are example code, not defaults of the installed API (see [examples](examples/README.md)). The complete standalone example follows.
 
 ## Quick start
 
 The block below runs as is. It builds 34 years of daily SST on an 8 × 8 grid and
 injects a warm patch in June 2015 whose middle row cools for a week, so the patch
-splits in two and merges again. To use your own data, replace the
-first block with `ds = xr.open_dataset("my_sst.nc")` plus a `domain_mask` and a
-`cell_area` variable.
+splits in two and merges again. To use your own data, follow
+[the recipe for your own daily file](examples/README.md#your-own-daily-file): it opens your
+file, adds a `domain_mask` and a `cell_area`, and declares your own source and reference period.
 
 ```python
 import numpy as np
@@ -301,7 +301,7 @@ spatial heatwaves. That is what the object and genealogy stages do.
 ### 4. Objects, tracking and genealogy
 
 The default recipe (`SpatialRecipe.default()`) segments exceedances into face-connected
-patches of at least 5% of the domain, then applies persistence. It does **not** track.
+patches of at least 4 grid cells, then applies persistence. It does **not** track.
 Tracking is an explicit last step, linking patches that share grid cells on consecutive days:
 
 ```python
@@ -332,8 +332,9 @@ explicitly, because a profile name alone does not fill in scientific choices.
 | **AHW**: joint TX+TN | TX and TN both > P90 on the same day (or TN lagged), ≥ 3 days | `upper` / `>` | Two components, `combination="and_daily"` | none |
 
 The threshold can be a percentile (`threshold_kind="percentile"`) or a fixed value
-(`threshold_kind="absolute"`, for example `(28.0, "degC")`). `season_months` restricts
-detection to some months.
+(`threshold_kind="absolute"`, for example `(28.0, "degC")`). Detection always uses the
+whole year; `catalog.select_months((1, 2, 12))` selects the events that touch some months (sorted,
+unique).
 
 ```python
 mcs = replace(definition, profile="schlegel2021", phenomenon="mcs", tail="lower",
@@ -371,7 +372,7 @@ profiles over land and ocean air.
 `BaselineSpec.method` selects the reference. Method parameters go in the `params` tuple.
 Unknown parameters raise `ValidationError` when fitting.
 
-| `method` | What it models | Default parameters (0.0.1) | Engines |
+| `method` | What it models | Default parameters (0.1.0) | Engines |
 |---|---|---|---|
 | `fixed_climatology` | Day-of-year percentile over a fixed reference period (Hobday et al. 2016) | Window and smoothing from the spec | core |
 | `detrended` | Polynomial trend + annual harmonics (or a climatology of the detrended series) | `trend_degree=1`, `n_harmonics=3`, `seasonal="harmonic"` | core |
@@ -411,7 +412,7 @@ measured differences between engines.
 | Input layer | `exceedance` (daily evidence) or `event_membership` (after temporal persistence) |
 | Connectivity | `Footprint.connected(rank)`: rank 1 = faces (4 on surfaces, 6 in volumes), rank 2/3 add edges and corners; `Footprint.disc(radius_km)`; `Footprint.explicit(offsets)`; `vertical_gap_m` for physical vertical links |
 | Morphology | `RecipeStep.morph("open" or "close", footprint)`; changed cells are kept in `added`/`removed` |
-| Area filter | `MinArea.default()` (5% of the domain), `none()`, `percentile`, `absolute_km`/`km2`/`km3` |
+| Area filter | `MinArea.default()` (at least 4 grid cells, `kind="cells"`), `none()`, `percentile`, `domain_fraction`, `absolute_km`/`km2`/`km3` |
 | Persistence | `RecipeStep.persist(...)` per cell on the processed geometry |
 | Tracking | `RecipeStep.track(min_overlap, max_gap_days, min_duration_days, link_measure=...)`; `link_measure` is `overlap_smaller`, `iou`, `source_fraction` or `target_fraction`; `analysis_mode` is `retrospective` or `monitoring` |
 | Genealogy | `LinkPolicy(measure, threshold, max_gap_days)`; `merge_rule` is `new_event` or `survivor` |
@@ -467,6 +468,7 @@ The notebooks are saved with their outputs, so they can be read on GitHub. The r
 | [Metrics](https://github.com/DanielCamarena/xhw/blob/main/docs/METRICS.md) · [Plotting](https://github.com/DanielCamarena/xhw/blob/main/docs/PLOTTING.md) | Compute tables and draw figures |
 | [Data](https://github.com/DanielCamarena/xhw/blob/main/docs/DATA.md) · [Tutorials](https://github.com/DanielCamarena/xhw/blob/main/docs/TUTORIALS.md) | Prepare your inputs and run the two synthetic tutorials |
 | [API reference](https://github.com/DanielCamarena/xhw/blob/main/docs/API.md) | Look up all 44 public names |
+| [Changelog](https://github.com/DanielCamarena/xhw/blob/main/CHANGELOG.md) | See what changed between versions before upgrading |
 | [Scientific contract](https://github.com/DanielCamarena/xhw/blob/main/docs/SCIENTIFIC_CONTRACT.md) · [Validation](https://github.com/DanielCamarena/xhw/blob/main/docs/VALIDATION.md) · [Reproducibility](https://github.com/DanielCamarena/xhw/blob/main/docs/REPRODUCIBILITY.md) | Check limits, evidence and recorded runs |
 
 ---

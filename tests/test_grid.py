@@ -72,6 +72,19 @@ def test_dates_before_gregorian_reform_rejected():
         surface_grid().check(ds.assign_coords(time=times))
 
 
+def test_a_daily_axis_with_a_fraction_of_a_second_is_rejected():
+    """catalog and graph windows are written to the second: such an axis would not match them."""
+    ds = surface_ds()
+    shifted = ds.time.values + np.timedelta64(100, "ms")
+    with pytest.raises(xhw.ValidationError, match="fraction of a second"):
+        surface_grid().check(ds.assign_coords(time=shifted))
+    noon = ds.time.values + np.timedelta64(12, "h")            # a whole time of day is fine
+    surface_grid().check(ds.assign_coords(time=noon))
+    floored = ds.assign_coords(time=shifted).assign_coords(
+        time=lambda d: d.time.dt.floor("s"))                   # the remedy the message gives
+    surface_grid().check(floored)
+
+
 def test_latitude_out_of_range_rejected():
     ds = surface_ds().assign_coords(lat=("y", np.linspace(80.0, 95.0, 7)))
     with pytest.raises(xhw.ValidationError, match="latitude"):

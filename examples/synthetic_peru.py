@@ -11,7 +11,6 @@ so every stage can be run in a minute. Results are illustrations, not climate fi
 from dataclasses import replace
 from pathlib import Path
 
-from _data import marine_definition, synthetic_peru_inputs
 from _report import (
     arguments,
     lineage_catalog_status,
@@ -27,6 +26,8 @@ from plotting import (
     sequence_figure,
     series_figure,
 )
+from profiles import marine_definition
+from synthetic_data import synthetic_peru_inputs
 
 import xhw
 
@@ -128,7 +129,7 @@ def run(data_dir: Path, output_dir: Path) -> dict:
         review="executed; synthetic reconstruction, an illustration and not a climate result",
         extra={
             "selection": "synthetic: 32 x 20 cells, 0.25 degree, lat -12 to -4, lon -82 to -77",
-            "generator": "examples/_data.py::synthetic_peru, seed 7, rounded to 0.01 degC",
+            "generator": "examples/synthetic_data.py::synthetic_peru, seed 7, rounded to 0.01 degC",
             "dynamic_baseline": dynamic.to_dict(),
             "comparison_denominator": "union of membership on jointly valid cell-days",
             "common_valid_cell_days": int(common_valid.sum()),

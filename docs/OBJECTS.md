@@ -20,7 +20,7 @@ refer to the chosen input layer, not a freely selected comparison layer.
 
 ```python
 default = xhw.SpatialRecipe.default()
-# exceedance -> segment (faces, size >= 5% of physical domain) -> persist
+# exceedance -> segment (faces, size >= 4 grid cells) -> persist
 patches = xhw.build_objects(mask, recipe=default)
 assert patches.has_label and not patches.has_track
 ```
@@ -42,11 +42,14 @@ Use `Footprint.connected(rank)`, a surface physical disk via
 `Footprint.disc(radius_km)`, or symmetric explicit index offsets. A physical
 horizontal disk is not a general 3-D distance neighbourhood.
 
-`MinArea.default()` means **5 percent**, represented by `value=5.0`, of the grid's
-declared physical domain measure. It is a configurable choice. A regional
+`MinArea.default()` means **at least 4 grid cells** (`kind="cells"`, `value=4.0`); it
+does not depend on the size of the domain, only on the resolution. 0.0.1 used 5 percent of
+the declared physical domain, still available as `MinArea(kind="domain_fraction",
+value=5.0)`. It is a configurable choice. A regional
 absolute minimum or `MinArea.none()` may better fit the question. A percentile
 minimum is calibrated from patch sizes; monitoring requires a separate frozen
-calibration sample. A warning reports when more than 90% of patches are discarded.
+calibration: an ObjectField built by xHW that ends before the window and whose areas
+record dated input bounds (ingested objects and arrays of areas are rejected). A warning reports when more than 90% of patches are discarded.
 Line sizes are lengths, surface sizes areas and volume sizes volumes; choose
 `absolute_km`, `absolute_km2` or `absolute_km3` accordingly.
 
@@ -155,12 +158,18 @@ rewriting the source labels; it answers a different geometry question.
 The track duration filter suppresses IDs of short components but retains their
 daily **patch labels**. `build_lineage` uses all daily labels, so its valid graph
 can contain short components that have no retained tracker ID. This is visible
-in the synthetic Peru tutorial (140 spacetime components versus 112 retained tracks) and in
-the real OISST case (136 versus 118).
+in the synthetic Peru tutorial (359 spacetime components versus 341 retained tracks).
 
-`graph.to_event_catalog(mask)` declares all graph rows qualified. It raises
-`InvariantError: qualified events shorter than min_duration_days` when a component
-is below the mask definition's minimum. The synthetic Peru tutorial records 28 such
-components (18 in the real OISST case) and uses `graph.dataset`, `.series()` and `.maps()` for analysis.
-It does not silently discard or relabel them. The synthetic export is valid and
-checked with `graph.check_catalog(...)`. Review qualification explicitly before using the export.
+The graph keeps every component and marks with `event_qualified` those that last the
+minimum duration of the track step (the minimum is in its `min_duration_days` attribute).
+`graph.to_event_catalog(mask)` exports only the qualified events; the short components stay
+in `graph.dataset`, `.series()` and `.maps()`. When both tracking and graph are retrospective
+and use the link policy of the track step, the exported rows are the retained tracks; in monitoring, tracking keeps
+short IDs flagged `track_qualified=False`, and a short component that grows in a later cut
+enters the catalog with the same event number. Objects without a track step give a minimum
+of 1 day, and graphs written before 0.1.0 try to export every event. If the track minimum is
+shorter than the mask definition's `min_duration_days`, a qualified component that is not
+cut by the window can still be shorter than the definition allows, and the export raises
+`InvariantError: qualified events shorter than min_duration_days (and not cut by the
+window)`; use a track minimum at least as long as the definition's. Check the export with
+`graph.check_catalog(...)`.

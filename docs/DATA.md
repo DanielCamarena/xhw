@@ -24,9 +24,11 @@ source = xhw.SourceRef(dataset_id="my-product-id", variable="sst",
                        checksum=f"sha256:{digest}")
 ```
 
-Combine this source with an explicit grid, baseline and definition: [the tutorial
-helpers](../examples/_data.py) show complete specs for a surface grid, and the
-[API](API.md) lists every field. `SourceRef` records identity; it does not validate scientific
+Combine this source with an explicit grid, baseline and definition: [the example
+factories](../examples/profiles.py) show complete specs for a surface or point grid, a
+marine definition and a fixed baseline, [the recipe for your own daily
+file](../examples/README.md#your-own-daily-file) puts them together, and the [API](API.md)
+lists every field. `SourceRef` records identity; it does not validate scientific
 quality. Treat a new input as a new, unreviewed run.
 
 ## Real data
@@ -40,7 +42,7 @@ information. Download times and cautions for each source are in that project's R
 
 ## The synthetic stand-in for OISST
 
-`examples/_data.py::synthetic_peru` generates, in about a second, a daily SST field on the same 32 × 20
+`examples/synthetic_data.py::synthetic_peru` generates, in about a second, a daily SST field on the same 32 × 20
 grid, with the same coast, seasonal cycle, trend and anomaly statistics as the OISST case. A few
 parameters were fitted once to OISST and stored in the code; no observed value is copied, and every
 random part comes from a seeded generator. It is statistically similar, not equal:
@@ -52,9 +54,14 @@ random part comes from a seeded generator. It is statistically similar, not equa
 | Trend (°C per year) | −0.0093 | −0.0092 |
 | Per-cell MHW events | 16 702 | 14 797 |
 | % of valid days in an MHW | 9.46 | 8.43 |
-| Tracks / spacetime events | 118 / 136 | 112 / 140 |
-| Splits / merges | 38 / 41 | 32 / 47 |
-| Largest event, maximum intensity (K) | 7.3 | 9.5 |
+| Tracks / spacetime events¹ | 118 / 136 | 112 / 140 |
+| Splits / merges¹ | 38 / 41 | 32 / 47 |
+| Largest event, maximum intensity (K)¹ | 7.3 | 9.5 |
+
+¹ With the minimum patch area of 0.0.1 (5% of the domain), the recipe of the registered OISST run;
+both columns use it. With the 0.1.0 default of 4 cells the synthetic run gives 341 / 359 tracks
+and spacetime events and 95 / 100 splits and merges
+([run record](run_records/synthetic_peru.json)); the OISST case has not been recomputed with it.
 
 Its tails are wider than OISST's (extremes of 11.6 and 33.4 °C against 13.4 and 30.0 °C): treat its
 figures as illustrations of the API, never as climate results.

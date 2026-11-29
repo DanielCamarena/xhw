@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "xhw"
-version = "0.0.1"
+version = "0.1.0"
 description = "Thermal extremes, dynamic baselines, spatial objects and their genealogy on native grids"
 readme = "README.md"
 authors = [{name = "Daniel Camarena", email = "vcamarenap@uni.pe"}]

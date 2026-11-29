@@ -7,7 +7,11 @@ Level 1 values are written by hand (declared numerical rules §): three referenc
 one-day window and type 7, so every threshold is a percentile of a few known numbers.
 """
 
+import importlib
 import json
+import threading
+import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -349,3 +353,56 @@ def test_in_base_rates_rejects_other_data():
     with pytest.raises(xhw.ValidationError, match="not fitted on these data"):
         xhw.in_base_rates(other, variable="sst", grid=grid(domain="land"),
                           baseline_result=result)
+
+
+
+# --- warnings of in_base_rates ---------------------------------------------------------
+
+def hand_case():
+    ds = year_valued(last="2003-12-31")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", xhw.XHWDataQualityWarning)  # three years: expected
+        result = xhw.fit_baseline(ds, variable="sst", grid=grid(domain="land"),
+                                  baseline=three_years(),
+                                  definition=perkins2013(variable="sst", min_duration_days=1))
+    return ds, result
+
+
+def test_in_base_rates_gives_each_warning_of_its_refits_once():
+    """The m - 1 refits repeat the sampling warning. They used to be silenced with
+    warnings.catch_warnings, which hid every data-quality warning of the loop, new ones too."""
+    ds, result = hand_case()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        xhw.in_base_rates(ds, variable="sst", grid=grid(domain="land"), baseline_result=result)
+    quality = [w for w in caught if issubclass(w.category, xhw.XHWDataQualityWarning)]
+    assert quality and len(quality) == len({str(w.message) for w in quality})
+    assert all(Path(w.filename).name == Path(__file__).name for w in quality)  # at the caller
+
+
+def test_in_base_rates_does_not_swallow_the_warnings_of_another_thread(monkeypatch):
+    """catch_warnings changed the filters of the whole process: while in_base_rates ran, the
+    data-quality warning of a fit in another thread was lost."""
+    ds, result = hand_case()
+    rates = importlib.import_module("xhw._rates")
+    real, started = rates.detect, []
+
+    def fit_elsewhere():
+        xhw.fit_baseline(ds, variable="sst", grid=grid(domain="land"),
+                         baseline=three_years(min_samples=1),
+                         definition=perkins2013(variable="sst", min_duration_days=1))
+
+    def detect(*args, **kwargs):
+        if not started:                       # once, in the middle of the refits
+            started.append(True)
+            other = threading.Thread(target=fit_elsewhere)
+            other.start()
+            other.join()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(rates, "detect", detect)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        xhw.in_base_rates(ds, variable="sst", grid=grid(domain="land"), baseline_result=result)
+    assert started
+    assert any("min_samples=1 " in str(w.message) for w in caught)  # only the other thread's fit

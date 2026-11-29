@@ -27,6 +27,7 @@ from ._mask import (
     check_entity,
     check_stored_id,
     columns,
+    cut_edges,
     load_attr_json,
     read_only,
     runs,
@@ -37,6 +38,7 @@ from ._schema import (
     SCHEMA_VERSIONS,
     check_choice,
     check_serializable_attrs,
+    is_int,
     require,
 )
 from ._specs import BaselineSpec, DefinitionSpec, Provenance
@@ -69,14 +71,37 @@ class EventRow(NamedTuple):
     fields: tuple  # (qualified, n_exc, n_gap, left, right, reason, contains_forecast)
 
 
-def event_rows(mask: XMask, analysis_mode: str) -> list[EventRow]:
+def load_layers(mask: XMask, extra: tuple[str, ...] = ()) -> xr.Dataset:
+    """In-memory copy of the layers the catalog reads: the four boolean layers, ``segment`` of a
+    forecast mask and those of `extra` present in the mask.
+
+    All lazy variables are evaluated by one call, so a shared lazy source runs once.
+    Memory: the retained layers (``exceedance``, ``event_membership``, ``joined_gap``,
+    ``valid`` and, for the metrics, ``temperature``, ``reference``, ``threshold`` and
+    ``filled``) are full (time, locations) arrays whose sizes add up. The peak of
+    `build_catalog` is higher: `_metrics` also allocates temporary buffers (indices, selections,
+    anomalies, intensities, categories) proportional to the event days and the series; no
+    factor is promised (see tests/test_materialization.py for a measurement).
+    """
+    ds = mask.dataset
+    names = [*BOOL_VARS]
+    if mask.grid.time_axes == "forecast":
+        names.append("segment")
+    names += [n for n in extra if n in ds and n not in names]
+    return ds[names].compute()
+
+
+def event_rows(mask: XMask, analysis_mode: str, loaded: xr.Dataset | None = None
+               ) -> list[EventRow]:
     """Events (membership runs) and, in monitoring, edge candidates, with censoring.
 
     A neighbouring invalid day censors the event on that side (``missing_data``); the first
-    and last days of the window censor as ``window_start``/``window_end``
-    (``forecast_horizon`` for forecast masks). Computes the mask data.
+    and last days of the window censor as ``window_start``/``window_end`` (``forecast_horizon``
+    for forecast masks). Computes the mask data (the layers of `load_layers` in one call, unless
+    the already loaded `loaded` is given).
     """
-    g, ds = mask.grid, mask.dataset
+    g = mask.grid
+    ds = loaded if loaded is not None else load_layers(mask)
     times = ds[g.time_dim].values
     exc, mem, gap, valid = (columns(ds[n], g.time_dim, g.spatial_dims) for n in BOOL_VARS)
     forecast = g.time_axes == "forecast"
@@ -84,6 +109,7 @@ def event_rows(mask: XMask, analysis_mode: str) -> list[EventRow]:
     shape = tuple(ds.sizes[d] for d in g.spatial_dims)
     last = times.size - 1
     min_days = mask.definition.min_duration_days
+    cut_start, cut_end = cut_edges(mask.dataset, g)
 
     def fields(col: int, s: int, e: int, qualified: bool) -> tuple:
         reason = 0
@@ -92,12 +118,22 @@ def event_rows(mask: XMask, analysis_mode: str) -> list[EventRow]:
         elif not valid[s - 1, col]:
             reason |= MISSING_DATA
         left = reason != 0
-        if e == last:
-            reason |= FORECAST_HORIZON if forecast else WINDOW_END
+        if e == last:   # a selection may end on an observed day of a forecast mask
+            reason |= FORECAST_HORIZON if forecast and seg[last] == 1 else WINDOW_END
         elif not valid[e + 1, col]:
             reason |= MISSING_DATA
         right = e == last or not valid[e + 1, col]
-        return (qualified, int(exc[s:e + 1, col].sum()), int(gap[s:e + 1, col].sum()),
+        n_exc = int(exc[s:e + 1, col].sum())
+        if qualified and (e - s + 1 < min_days or n_exc == 0):
+            # only the part of a longer event that a selection cut: the mask must
+            # record that it was decided with days beyond that edge
+            require((s == 0 and cut_start) or (e == last and cut_end),
+                    f"event membership on {np.datetime_as_string(times[s], unit='D')}.."
+                    f"{np.datetime_as_string(times[e], unit='D')} is shorter than "
+                    f"min_duration_days or has no exceedance, and the mask does not record "
+                    "that a selection cut it there (input_start/input_end)",
+                    InvariantError)
+        return (qualified, n_exc, int(gap[s:e + 1, col].sum()),
                 bool(left), bool(right), reason, bool(np.any(seg[s:e + 1] == 1)))
 
     rows: list[EventRow] = []
@@ -134,6 +170,9 @@ class EventCatalog:
     source_mask_run_id: str
     window_start: str
     window_end: str
+    #: schema version of the product: the one of this package for a built result, the one of
+    #: the file for a read one (rewriting it keeps that label)
+    schema_version: str = SCHEMA_VERSIONS["EventCatalog"]
 
     @classmethod
     def from_dataset(
@@ -151,6 +190,8 @@ class EventCatalog:
         Catalog rows are 1-D and small: their value rules are validated at construction.
         """
         require(isinstance(ds, xr.Dataset), "expected an xarray.Dataset")
+        require(ds.attrs.get("xhw_schema") != "EventCatalogSeasonView",
+                "a season view (EventCatalog.select_months) is not a catalog")
         if mask is None and granularity is None and analysis_mode is None and provenance is None:
             check_entity(ds, "EventCatalog")
             definition = DefinitionSpec.from_dict(load_attr_json(ds, "xhw_definition"))
@@ -169,6 +210,7 @@ class EventCatalog:
                 "source_mask_run_id": ds.attrs["source_mask_run_id"],
                 "window_start": ds.attrs["window_start"],
                 "window_end": ds.attrs["window_end"],
+                "schema_version": str(ds.attrs["xhw_schema_version"]),
             }
         elif mask is not None and None not in (granularity, analysis_mode, provenance):
             require(isinstance(mask, XMask), "mask must be an XMask")
@@ -219,6 +261,44 @@ class EventCatalog:
     def baseline_id(self) -> str:
         return self.baseline.spec_id
 
+    def select_months(self, months: tuple[int, ...]) -> xr.Dataset:
+        """Rows of the qualified events that touch the calendar `months`.
+
+        Detection always uses the whole year: a season selects events, it never cuts or drops
+        them. An event is kept when at least one day of ``[start, end]`` falls in `months` (an
+        event of 29 Dec-6 Jan counts for January); its row is unchanged, so its duration,
+        intensities and censoring describe the whole event. Monitoring candidates
+        (``qualified=False``) are not events and are left out. The added column
+        ``n_season_days`` counts the days of ``[start, end]`` inside `months`: sum it for
+        "event days in the season".
+
+        Returns a new Dataset for analysis, not an EventCatalog: ``xhw_schema`` is
+        ``EventCatalogSeasonView`` (so `EventCatalog.from_dataset` refuses it), with the
+        catalog's other attributes, ``season_months`` and ``source_catalog_run_id``.
+        """
+        require(isinstance(months, tuple) and len(months) > 0
+                and all(is_int(m) and 1 <= m <= 12 for m in months),
+                "months must be a non-empty tuple of ints 1..12")
+        require(list(months) == sorted(set(months)), "months must be sorted and unique")
+        ds = self.to_dataset()
+        starts = np.asarray(ds["start"].values, "datetime64[D]")
+        ends = np.asarray(ds["end"].values, "datetime64[D]")
+        wanted = np.zeros(13, bool)
+        wanted[[int(m) for m in months]] = True
+        counts = np.zeros(starts.size, np.int64)
+        for i, (s, e) in enumerate(zip(starts, ends)):
+            days = np.arange(s, e + _ONE_DAY, _ONE_DAY)
+            month = days.astype("datetime64[M]").astype(np.int64) % 12 + 1
+            counts[i] = int(wanted[month].sum())
+        ds["n_season_days"] = (EVENT_DIM, counts, {
+            "long_name": "days of the event inside the selected months"})
+        keep = (counts > 0) & np.asarray(ds["qualified"].values, bool)
+        out = ds.isel({EVENT_DIM: np.flatnonzero(keep)})
+        out.attrs.update({"xhw_schema": "EventCatalogSeasonView",
+                          "season_months": json.dumps([int(m) for m in months]),
+                          "source_catalog_run_id": self.provenance.run_id})
+        return out
+
     # -- serialization ------------------------------------------------------------------
 
     def to_dataset(self) -> xr.Dataset:
@@ -226,7 +306,7 @@ class EventCatalog:
         ds.attrs.update({
             "Conventions": CONVENTIONS,
             "xhw_schema": "EventCatalog",
-            "xhw_schema_version": SCHEMA_VERSIONS["EventCatalog"],
+            "xhw_schema_version": self.schema_version,
             "xhw_definition": self.definition.to_json(),
             "xhw_baseline": self.baseline.to_json(),
             "xhw_provenance": self.provenance.to_json(),
@@ -255,7 +335,8 @@ class EventCatalog:
         require(start <= end, "window_start must not be after window_end")
         if self.analysis_mode == "monitoring":
             require(self.baseline.available_before(start),
-                    "monitoring requires a baseline available before the window ")
+                    "monitoring requires a baseline available before the window; a "
+                    "dynamic baseline must be fitted with fit_mode='causal'")
         ds = self._dataset
         names = (*_INT_VARS, *_BOOL_VARS, *_TIME_VARS, "censor_reason",
                  *(index_var(d) for d in self.location_dims))
@@ -301,10 +382,15 @@ class EventCatalog:
         check(v["duration_days"] == days, "duration_days != end - start + 1")
         check(v["duration_days"] == v["n_exceedance_days"] + v["n_joined_gap_days"],
               "duration_days != n_exceedance_days + n_joined_gap_days")
-        check((v["n_exceedance_days"] >= 1) & (v["n_joined_gap_days"] >= 0), "negative counts")
+        # an event censored by a window edge may be the part of a longer event that lies in the
+        # window (a mask selected after `detect`): shorter, and possibly only joined gap days
+        partial = (reason & (WINDOW_START | WINDOW_END | FORECAST_HORIZON)) != 0
+        check((v["n_exceedance_days"] >= 0) & (v["n_joined_gap_days"] >= 0), "negative counts")
+        check((v["n_exceedance_days"] >= 1) | (partial & qualified),
+              "events without an exceedance day (and not cut by the window)")
         min_days = self.definition.min_duration_days
-        check(~qualified | (v["duration_days"] >= min_days),
-              "qualified events shorter than min_duration_days")
+        check(~qualified | (v["duration_days"] >= min_days) | partial,
+              "qualified events shorter than min_duration_days (and not cut by the window)")
         check(qualified | ((v["duration_days"] < min_days) & (v["n_joined_gap_days"] == 0)
                            & (left | right)),
               "candidates must be short, gap-free and censored")

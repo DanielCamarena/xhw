@@ -20,10 +20,12 @@ execution alone does not grant scientific approval.
 | Geometry and daily segmentation | SpatialRecipe, build_objects | [morphology](../tests/test_morph.py), [objects](../tests/test_objects.py), [structured grids](../tests/test_structured.py) | Synthetic, synthetic Peru |
 | Volume and physical vertical connectivity | VerticalSpec, Footprint | [volumes](../tests/test_volumes.py), [vertical](../tests/test_vertical.py) | GLORYS retained levels, in [xhw-benchmark](https://github.com/DanielCamarena/xhw-benchmark) |
 | Explicit overlap tracking | RecipeStep.track | [tracking](../tests/test_tracking.py), [track rules](../tests/test_track_rules.py) | Synthetic, synthetic Peru |
-| Genealogy, branches and spacetime groups | build_lineage, LineageGraph | [genealogy](../tests/test_lineage.py), [external comparison](../tests/test_equivalence_lineage.py) | Manually checked split/merge; synthetic Peru graph; real graphs in [xhw-benchmark](https://github.com/DanielCamarena/xhw-benchmark) |
+| Genealogy, branches and spacetime groups | build_lineage, LineageGraph | [genealogy](../tests/test_lineage.py), [censoring and qualified events](../tests/test_lineage_censoring.py), [external comparison](../tests/test_equivalence_lineage.py) | Manually checked split/merge; synthetic Peru graph; real graphs in [xhw-benchmark](https://github.com/DanielCamarena/xhw-benchmark) |
 | Weighted metrics and map/series inspection | graph.series/maps, mask.intensity | [metrics](../tests/test_lineage_metrics.py), [supports](../tests/test_lineage_supports.py) | Size/intensity curves, occupied-day maps |
 | External label ingestion/comparison | ingest_objects, compare_objects, neighbor_fraction | [ingestion](../tests/test_ingest.py), [object references](../tests/test_equivalence_objects.py) | API walkthrough and complete signatures |
 | Optional merge partition | partition_merges | [partition tests](../tests/test_partition.py) | API walkthrough; new geometry output |
+| Monitoring without later data, selections and seasons | build_catalog, build_objects, build_lineage (`analysis_mode="monitoring"`), EventCatalog.select_months | [monitoring](../tests/test_monitoring_future.py), [selections and cuts](../tests/test_selection_and_monitoring.py), [seasons](../tests/test_season.py) | [API reference](API.md) |
+| Non-finite values and short windows | detect, interpolate_gaps, aggregate_daily | [non-finite](../tests/test_nonfinite.py), [short windows](../tests/test_short_windows.py), [materialization](../tests/test_materialization.py) | [Scientific contract](SCIENTIFIC_CONTRACT.md) |
 | Serialization and identity | to_dataset/from_dataset; spec JSON | [round trips](../tests/test_roundtrip.py), [public API snapshot](../tests/test_api_snapshot.py) | API walkthrough |
 | Figures (example code, not API) | none; [plotting.py](../examples/plotting.py) over xarray/Matplotlib | [documented code test](../tests/test_documentation_code.py) runs the README and plotting guide | [Plotting guide](PLOTTING.md); both tutorials |
 | Declarative association metadata | CouplingSpec | [metadata tests](../tests/test_specs.py); no association engine | Explicitly labelled declarative in API |
@@ -36,8 +38,8 @@ execution alone does not grant scientific approval.
 | Synthetic Peru reconstruction | Executed; generator, tests and run record agree (the record's source checksum is reproduced by the generator) | Illustration of the API, not a climate result |
 | Real-data cases (OISST, OSTIA, ERA5, GLORYS) | Executed and reproduced in [xhw-benchmark](https://github.com/DanielCamarena/xhw-benchmark) | OISST temporal reference approved; every other summary pending scientific review |
 
-[Catalog export qualification](OBJECTS.md#catalog-export-qualification) requires
-components that meet the mask definition's duration rule. A valid graph can retain
-shorter components for analysis through its dataset, series and maps.
+[Catalog export qualification](OBJECTS.md#catalog-export-qualification): the tracked
+catalog holds the components that last the track minimum (`event_qualified`). A valid
+graph keeps shorter components for analysis through its dataset, series and maps.
 The tests cover input errors, hand-calculated tutorial expectations and deterministic
 synthetic generation.

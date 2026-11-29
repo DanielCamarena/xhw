@@ -8,6 +8,12 @@ synthetic series (no noise), from the temporal detection machinery applied to th
 or from closed forms (moving windows over a linear trend).
 """
 
+import contextlib
+import sys
+import types
+import warnings
+from pathlib import Path
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -333,6 +339,42 @@ def test_spatial_chunks_are_lazy_and_equal_to_eager():
     eager.check_invariants()
 
 
+@pytest.mark.parametrize("method, params", [
+    ("fixed_climatology", ()), ("detrended", ()),
+    ("shifting", (("window_years", 3), ("min_years", 3)))])
+def test_cells_without_data_need_no_silenced_warning(monkeypatch, method, params):
+    """Cells outside the domain have no sample. The reductions used to silence NumPy's
+    warning with warnings.catch_warnings, which is not thread-safe: under Dask's threads one
+    task restored the filters of another and the warning came out at random. The fit must
+    not need it, so here xhw cannot silence anything and no RuntimeWarning may appear."""
+    unsilenced = types.SimpleNamespace(**vars(warnings))
+    unsilenced.catch_warnings = lambda *args, **kwargs: contextlib.nullcontext()
+    unsilenced.simplefilter = lambda *args, **kwargs: None
+    for module in list(sys.modules.values()):
+        if module.__name__.split(".")[0] == "xhw" and getattr(module, "warnings", None) is warnings:
+            monkeypatch.setattr(module, "warnings", unsilenced)
+    times = daily_times("1991-01-01", "2000-12-31")
+    cols = 4
+    values = exact_series(times)[:, None] + np.zeros((times.size, cols))
+    values[:, 1::2] = np.nan                                   # land: no data at all
+    values[: times.size // 2, 2] = np.nan                      # sea cell observed late
+    ds = xr.Dataset({"sst": (("time", "along"), values, {"units": "degC"}),
+                     "domain_mask": ("along", np.arange(cols) % 2 == 0),
+                     "length": ("along", np.ones(cols), {"units": "m"})},
+                    coords={"time": times, "along": ("along", np.arange(cols) * 1.0,
+                                                     {"units": "m"})})
+    g = grid(support="line", topology="transect", spatial_dims=("along",),
+             coords=xhw.CoordRoles(along="along"),
+             cell_measure=xhw.CellMeasure(kind="length", var="length", units="m"))
+    spec = dyn(method=method, params=params, reference_period=("1991-01-01", "2000-12-31"))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fit = xhw.fit_baseline(ds, variable="sst", grid=g, baseline=spec, definition=hobday())
+    assert [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)] == []
+    assert np.isnan(fit.dataset["threshold"].isel(along=1)).all()  # no sample: no threshold
+    assert np.isfinite(fit.dataset["threshold"].isel(along=0)).any()  # shifting: first years NaN
+
+
 # --- level 2: a warming climate -----------------------------------------------------------
 
 def test_detrended_baseline_removes_the_spurious_trend_of_a_warming_climate():
@@ -617,6 +659,22 @@ def test_gam_cutoff_never_uses_later_data():
         np.testing.assert_array_equal(a[name].values, b[name].values, err_msg=name)
 
 
+def test_gam_warns_in_causal_mode_only():
+    # gam's reference moves near the end of the data, so causal use is warned, not
+    # rejected; the other methods and gam in retrospective mode stay silent
+    times = daily_times("1995-01-01", "2012-12-31")
+    data = point(noisy(times), times)
+    causal = dict(fit_mode="causal", available_until="2010-12-31",
+                  reference_period=("1996-01-01", "2010-12-31"))
+    with pytest.warns(xhw.XHWDataQualityWarning, match="gam in causal mode"):
+        fit(data, dyn("gam", **causal))
+    for spec in (dyn("gam"), dyn("detrended", **causal)):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            fit(data, spec)
+        assert not [w for w in caught if "gam in causal mode" in str(w.message)]
+
+
 def test_gam_default_keeps_most_of_a_one_year_event():
     times = daily_times("1980-01-01", "2019-12-31")
     base = exact_series(times)
@@ -758,3 +816,52 @@ def test_cells_outside_the_domain_are_not_decomposed(method, monkeypatch):
                                    err_msg=name)
         assert np.isnan(masked.dataset[name].isel(along=~inside).values).all()
     masked.check_invariants()
+
+
+
+@pytest.mark.parametrize("method, params, extra", [
+    ("fixed_climatology", (), {}), ("detrended", (), {}),
+    ("gam", (), {"fit_mode": "causal", "available_until": "2000-12-31"})])
+def test_fit_baseline_warnings_point_at_its_caller(method, params, extra):
+    """The sampling (and gam causal) warnings of fit_baseline named lines inside xhw: one frame
+    short on the fixed path, two on the dynamic one."""
+    times = daily_times("1991-01-01", "2000-12-31")
+    ds = point(exact_series(times), times)
+    spec = dyn(method=method, params=params, reference_period=("1991-01-01", "2000-12-31"),
+               **extra)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        xhw.fit_baseline(ds, variable="sst", grid=grid(), baseline=spec, definition=hobday())
+    quality = [w for w in caught if issubclass(w.category, xhw.XHWDataQualityWarning)]
+    assert quality
+    assert {Path(w.filename).name for w in quality} == {Path(__file__).name}
+
+
+def test_stats_keeps_the_values_of_the_previous_reductions():
+    """_stats no longer reduces columns without data; on the others its values are bit for bit
+    those of the reductions it replaced (np.percentile on complete columns, np.nanpercentile
+    on partial ones, np.nanmean), including +-inf read as missing."""
+    from xhw._baseline import _stats
+
+    rng = np.random.default_rng(11)
+    sample = rng.normal(20.0, 3.0, (75, 5))
+    sample[10:30, 1] = np.nan                       # partial
+    sample[:, 2] = np.nan                           # no data
+    sample[[3, 40], 3] = [np.inf, -np.inf]          # partial through +-inf
+    thr, ref, count = _stats(sample, 90.0, "linear")
+    clean = np.where(np.isfinite(sample), sample, np.nan)
+    complete, partial = [0, 4], [1, 3]
+    with warnings.catch_warnings():                 # the reference reductions warn on column 2
+        warnings.simplefilter("ignore", RuntimeWarning)
+        expected_ref = np.nanmean(clean, axis=0)
+        expected_partial = np.nanpercentile(clean[:, partial], 90.0, axis=0, method="linear")
+    expected_complete = np.percentile(clean[:, complete], 90.0, axis=0, method="linear")
+    np.testing.assert_array_equal(thr[complete], expected_complete)
+    np.testing.assert_array_equal(thr[partial], expected_partial)
+    np.testing.assert_array_equal(ref, expected_ref)            # NaN on column 2 for both
+    assert np.isnan(thr[2]) and count.tolist() == [75, 55, 0, 73, 75]
+    full = sample[:, complete]                      # all complete: the other branch
+    full_thr, full_ref, _ = _stats(full, 90.0, "linear")
+    # against the same input array: NumPy's summation order depends on the array's shape
+    np.testing.assert_array_equal(full_thr, np.percentile(full, 90.0, axis=0, method="linear"))
+    np.testing.assert_array_equal(full_ref, np.nanmean(full, axis=0))

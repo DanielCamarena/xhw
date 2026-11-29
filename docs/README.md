@@ -7,8 +7,8 @@ which scientific choices affect the result, and how to reproduce it?**
 |---|---|---|
 | First use | [Getting started](GETTING_STARTED.md) | Install and detect a known event without data or downloads |
 | Processing | [Pipeline](PIPELINE.md) → [baselines](BASELINES.md) → [objects and genealogy](OBJECTS.md) → [metrics](METRICS.md) → [plotting](PLOTTING.md) | Understand each representation and its limits |
-| Worked examples | [Tutorials](TUTORIALS.md) | Read executed notebooks or run their paired scripts |
-| Your own data | [Data and provenance](DATA.md) | Prepare units, sampling, masks and physical measures; where the real-data cases live |
+| Worked examples | [Tutorials](TUTORIALS.md), [what each example is for](../examples/README.md) | Read executed notebooks or run their paired scripts |
+| Your own data | [Recipe for your own daily file](../examples/README.md#your-own-daily-file), [data and provenance](DATA.md) | Prepare units, sampling, masks and physical measures; where the real-data cases live |
 | Reference | [Public API](API.md) | Find signatures, inspection, serialization and errors |
 | Audit | [Scientific contract](SCIENTIFIC_CONTRACT.md), [validation](VALIDATION.md), [reproducibility](REPRODUCIBILITY.md), [capability evidence](CAPABILITIES.md) | Distinguish implementation, execution and scientific review |
 | Attribution | [Sources and licenses](THIRD_PARTY.md) | Identify scientific and software references |
@@ -28,7 +28,7 @@ which scientific choices affect the result, and how to reproduce it?**
 | Run a real-data case or download a source | [xhw-benchmark](https://github.com/DanielCamarena/xhw-benchmark) |
 | Check what was validated and how | [Validation](VALIDATION.md), [capabilities](CAPABILITIES.md) |
 
-All public guides describe the publication installation, version **0.0.1**.
+All public guides describe the publication installation, version **0.1.0**.
 Examples use its public API and their local helper files; no development checkout
 or private benchmark package is required. Notebook outputs are saved so the
 examples can be read on GitHub without the original data files.

@@ -5,8 +5,8 @@
 Both tutorials generate their input, so they need no data files, credentials or network. Their
 notebooks contain **executed static figures and tables**, so they can be read on GitHub without
 Jupyter. Every notebook shows the principal xHW calls by stage; its paired script performs the
-same analysis. Shared local helpers handle explicit specs and synthetic inputs
-([_data.py](../examples/_data.py)), reports ([_report.py](../examples/_report.py)) and Matplotlib
+same analysis. Shared local helpers handle the contracts ([profiles.py](../examples/profiles.py)),
+synthetic inputs ([synthetic_data.py](../examples/synthetic_data.py)), reports ([_report.py](../examples/_report.py)) and Matplotlib
 figures ([plotting.py](../examples/plotting.py), documented in the [plotting guide](PLOTTING.md)).
 The real-data tutorials (OISST over Peru and the equatorial Pacific, OSTIA, ERA5 and GLORYS) are in the companion project
 [xhw-benchmark](https://github.com/DanielCamarena/xhw-benchmark/blob/main/docs/TUTORIALS.md).
@@ -22,7 +22,7 @@ python -m pip install -r examples/requirements-interactive.txt
 | Synthetic | [synthetic.ipynb](../examples/synthetic.ipynb) | [synthetic.py](../examples/synthetic.py) | Masks, geometry, IDs, splits/merges and metrics with manual expectations |
 | Synthetic Peru | [synthetic_peru.ipynb](../examples/synthetic_peru.ipynb) | [synthetic_peru.py](../examples/synthetic_peru.py) | MHW/MCS, fixed versus detrended baselines, temporal and spatial events on a realistic-sized field |
 
-The results below come from these executions on publication 0.0.1. Exact run records include
+The results below come from these executions on publication 0.1.0. Exact run records include
 specs, checksum, versions and review state; see [reproducibility](REPRODUCIBILITY.md). The core's
 `check_invariants`, `check_against` and applicable graph/catalog checks run in both formats.
 Plotting is done with xarray/Matplotlib; xHW has no native plotting API.
@@ -91,14 +91,15 @@ The detrended method (degree-1 trend, three harmonics, fitted retrospectively) a
 reference question: its membership overlaps the fixed one with a Jaccard index of 0.919 on jointly
 valid cell-days, without area weighting. This is a comparison of definitions, not a ranking.
 
-Spatial recipe: event membership → face patches of at least 5% of the ocean area → tracking with any
-positive smaller-object overlap, no object gaps and a five-day minimum. There are 2 623 daily
-patches in 112 retained tracks; the genealogy has 292 branches and 140 spacetime components, with
-32 split nodes and 47 merge nodes. The largest by area-time is event 32, lasting 392 calendar days
-(it is the 1997–98 pulse placed in the generator). The graph holds 28 components shorter than five
-days whose patch labels are kept but whose track IDs were filtered, so the qualified
-`EventCatalog` export rejects them: the known 0.0.1 constraint described in
-[Objects](OBJECTS.md#catalog-export-qualification).
+Spatial recipe: event membership → face patches of at least 4 grid cells (`MinArea.default()`) →
+tracking with any positive smaller-object overlap, no object gaps and a five-day minimum. There
+are 5 798 daily patches in 341 retained tracks; the genealogy has 747 branches and 359 spacetime
+components, with 95 split nodes and 100 merge nodes. The largest by area-time is event 80, lasting
+395 calendar days, from 18 February 1997 to 19 March 1998 (it is the 1997–98 pulse placed in the
+generator). The graph keeps 18 components shorter than five days, whose patch labels are kept but
+whose track IDs were filtered; they are marked by `event_qualified`, and the tracked
+`EventCatalog` holds the other 341, one per retained track (see
+[Objects](OBJECTS.md#catalog-export-qualification)).
 
 ![Frequency of MHW and MCS in the synthetic Peru field](assets/synthetic_peru/frequency.png)
 
@@ -113,8 +114,7 @@ to events at each cell.*
 ![Size and intensity through the largest spacetime event](assets/synthetic_peru/metrics.png)
 
 *Occupied area in km², area-weighted signed intensity in K relative to the reference, and occupied
-days per cell for event 32. The generator's maximum intensity here (about 9.5 K) is higher than the
-7.3 K of the corresponding OISST event; its extremes are wider than the real ones.*
+days per cell for event 80. The generator's maximum intensity here is about 9.5 K.*
 
 ## Re-run notebooks and compare formats
 

@@ -10,20 +10,28 @@ count under a `LinkPolicy`. Edges below the threshold stay in the table. Everyth
 derived from the linked edges:
 
 - node type by life cycle (``isolated``, ``birth``, ``death``, ``continuation``, ``complex``)
-  and the flags ``is_split`` (two or more linked children) and ``is_merge`` (two or more
-  linked parents);
-- branches: maximal chains of 1 -> 1 links; a split ends the parent branch and starts one
-  branch per child, a merge ends the incoming branches and starts one ("terminate and
-  create");
-- the dominance annotation of every linked edge, with the rule of object tracking monitoring
-  (largest ``dominance_measure``, ties by ``tie_rule``), and ``dominant_tied`` when a tie
-  decided;
+  and the flags ``is_split`` (two or more linked children) and ``is_merge`` (two or more linked
+  parents);
+- branches: maximal chains of 1 -> 1 links; a split ends the parent branch and starts one branch
+  per child, a merge ends the incoming branches and starts one ("terminate and create");
+- the dominance annotation of every linked edge, with the rule of object tracking in
+  monitoring (largest ``dominance_measure``, ties by ``tie_rule``), and ``dominant_tied`` when a
+  tie decided;
 - spacetime events: in ``retrospective`` the connected components of the linked edges,
   numbered like the ``track_id`` of object tracking (by first day, then first cell); in
   ``monitoring`` events are assigned forward and never rewritten: when events join, by default
   both are frozen with ``merged_into`` pointing to a new event (``merge_rule="new_event"``),
   or the dominant one survives as in object tracking (``merge_rule="survivor"``). The metrics
-  of the event they join are computed over the union of their nodes .
+  of the event they join are computed over the union of their nodes;
+- censoring of the events: an event is censored on one side if it touches that edge of
+  the window or if days without data next to that end could hide its continuation
+  (``event_open_days_left`` / ``event_open_days_right``). The free ends of the branches
+  (no parent or no child branch) are censored by the same rule
+  (``branch_open_days_left`` / ``branch_open_days_right``); an end fixed by a split or a
+  merge is structural and stays known;
+- ``event_qualified``: whether each event lasts the minimum duration of the track step of
+  the objects; the tracked catalog holds only the qualified events, as object tracking
+  gives no ``track_id`` to a shorter track, and the graph keeps every event.
 
 Works on lines, surfaces and volumes of structured objects: the edges are computed on the flat
 view of object tracking, so they do not depend on the support; the measures are in the cell
@@ -52,6 +60,7 @@ from ._schema import (
     check_serializable_attrs,
     is_int,
     is_number,
+    parse_version,
     require,
 )
 from ._specs import GridSpec, ProcessingStep, Provenance, _spec
@@ -76,6 +85,26 @@ _EVENT_VARS = ("event_number", "event_start", "event_end", "event_duration_days"
                "event_active_days", "event_bridged_days", "event_n_objects", "event_n_branches",
                "event_n_splits", "event_n_merges", "event_merged_into",
                *(f"event_{name}" for name in _GROUP_METRICS))
+#: days open for missing data next to each end of an event (schema 0.2); a graph of
+#: schema 0.1 has none of them and its events are censored by the window only
+_OPEN_VARS = ("event_open_days_left", "event_open_days_right")
+_OPEN_LONG_NAMES = {
+    "event_open_days_left": "days before the first day of the event up to the earliest day "
+                            "without data in its first-day cells (0: start known)",
+    "event_open_days_right": "days after the last day of the event up to the latest day "
+                             "without data in its last-day cells (0: end known)"}
+#: also schema 0.2: open days of the free ends of the branches
+#: (an end with no parent or no child branch; an end fixed by a split or a merge is structural)
+#: and whether each event lasts the minimum duration of the track step of the objects
+_BRANCH_OPEN_VARS = ("branch_open_days_left", "branch_open_days_right")
+_QUALIFIED_VARS = (*_BRANCH_OPEN_VARS, "event_qualified")
+#: the variables that schema 0.2 adds; they go together
+_V02_VARS = (*_OPEN_VARS, *_QUALIFIED_VARS)
+_BRANCH_OPEN_LONG_NAMES = {
+    "branch_open_days_left": "days before the first day of a branch without a parent up to the "
+                             "earliest day without data in its first-day cells",
+    "branch_open_days_right": "days after the last day of a branch without a child up to the "
+                              "latest day without data in its last-day cells"}
 _ATTRS = ("Conventions", "xhw_schema", "xhw_schema_version", "xhw_grid", "xhw_policy",
           "policy_id", "xhw_provenance", "definition_id", "baseline_id", "source_objects_run_id",
           "source_mask_run_id", "analysis_mode", "merge_rule", "final_after_days",
@@ -311,6 +340,8 @@ class LineageGraph:
     final_after_days: int
     window_start: str
     window_end: str
+    #: schema version: the current one for a built graph, the file's for one read from a file
+    schema_version: str = SCHEMA_VERSIONS["LineageGraph"]
 
     @classmethod
     def _make(cls, ds: xr.Dataset, **fields) -> LineageGraph:
@@ -329,6 +360,8 @@ class LineageGraph:
             require(name in ds.attrs, f"serialized attribute {name!r} is missing", SchemaError)
         policy = LinkPolicy.from_dict(load_attr_json(ds, "xhw_policy"))
         check_stored_id(ds, "policy_id", policy)
+        version = str(ds.attrs["xhw_schema_version"])
+        ds = _open_days_as_integers(_as_declared(ds, version))
         return cls._make(
             ds.copy(deep=True) if copy else ds,
             grid=GridSpec.from_dict(load_attr_json(ds, "xhw_grid")), policy=policy,
@@ -338,7 +371,8 @@ class LineageGraph:
             source_objects_run_id=ds.attrs["source_objects_run_id"],
             source_mask_run_id=ds.attrs["source_mask_run_id"],
             final_after_days=int(ds.attrs["final_after_days"]),
-            window_start=ds.attrs["window_start"], window_end=ds.attrs["window_end"])
+            window_start=ds.attrs["window_start"], window_end=ds.attrs["window_end"],
+            schema_version=version)
 
     # -- access -------------------------------------------------------------------------
 
@@ -512,9 +546,10 @@ class LineageGraph:
         definition and the baseline). ``n_exceedance_days`` and ``n_joined_gap_days`` are the
         days with a patch and the bridged days; the metrics of the graph follow without the
         ``event_`` prefix. In monitoring the rows include the events frozen by a join
-        (``merged_into`` > 0).
-        """
-        from ._catalog import WINDOW_END, WINDOW_START, EventCatalog
+        (``merged_into`` > 0). Censoring: ``censor_reason`` holds the window bits
+        and ``missing_data`` when the event has open days on some side (schema 0.2; a graph of
+        schema 0.1 gives the window bits only)."""
+        from ._catalog import EventCatalog
         from ._mask import XMask
 
         require(isinstance(mask, XMask), "mask must be an XMask")
@@ -525,25 +560,27 @@ class LineageGraph:
         ds = self._dataset
         k = ds.sizes[EVENT_DIM]
         start, end = ds["event_start"].values, ds["event_end"].values
-        w0, w1 = np.datetime64(self.window_start, "ns"), np.datetime64(self.window_end, "ns")
-        reason = ((start == w0) * WINDOW_START + (end == w1) * WINDOW_END).astype(np.uint8)
+        left, right, reason = self._censoring()
         rows = xr.Dataset({
             "event_id": ("event", ds["event_number"].values.astype(np.int64)),
             "start": ("event", start), "end": ("event", end),
             "duration_days": ("event", ds["event_duration_days"].values.astype(np.int64)),
             "n_exceedance_days": ("event", ds["event_active_days"].values.astype(np.int64)),
             "n_joined_gap_days": ("event", ds["event_bridged_days"].values.astype(np.int64)),
-            "left_censored": ("event", start == w0), "right_censored": ("event", end == w1),
+            "left_censored": ("event", left), "right_censored": ("event", right),
             "qualified": ("event", np.ones(k, bool)),
             "contains_forecast": ("event", np.zeros(k, bool)),
             "censor_reason": ("event", reason),
         })
         skip = {"event_number", "event_start", "event_end", "event_duration_days",
                 "event_active_days", "event_bridged_days", "event_left_censored",
-                "event_right_censored"}
+                "event_right_censored", "event_qualified"}
         for name, var in ds.data_vars.items():
             if var.dims == (EVENT_DIM,) and name not in skip:
                 rows[name.split("_", 1)[1]] = ("event", var.values, dict(var.attrs))
+        # an event shorter than the minimum duration of the track step is not catalogued, as
+        # object tracking gives it no track_id; the graph keeps it, marked
+        rows = rows.isel(event=self._catalogued())
         if provenance is None:
             provenance = Provenance.new(
                 parents=(mask.provenance.run_id, self.provenance.run_id),
@@ -553,6 +590,36 @@ class LineageGraph:
                                          analysis_mode=self.analysis_mode,
                                          provenance=provenance)
 
+    def _censoring(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """``(left, right, censor_reason)`` of the events for the tracked catalog."""
+        from ._catalog import MISSING_DATA, WINDOW_END, WINDOW_START
+
+        ds = self._dataset
+        start, end = ds["event_start"].values, ds["event_end"].values
+        w0, w1 = np.datetime64(self.window_start, "ns"), np.datetime64(self.window_end, "ns")
+        reason = ((start == w0) * WINDOW_START + (end == w1) * WINDOW_END).astype(np.uint8)
+        if not self._has_open_days:
+            return start == w0, end == w1, reason
+        open_left = np.asarray(ds["event_open_days_left"].values) > 0
+        open_right = np.asarray(ds["event_open_days_right"].values) > 0
+        reason |= np.where(open_left | open_right, MISSING_DATA, 0).astype(np.uint8)
+        return (np.asarray(ds["event_left_censored"].values, bool),
+                np.asarray(ds["event_right_censored"].values, bool), reason)
+
+    @property
+    def _has_open_days(self) -> bool:
+        """Whether the graph holds the censoring by missing data of events and branches and
+        the qualified events (schema 0.2)."""
+        return all(name in self._dataset.data_vars for name in _V02_VARS)
+
+    def _catalogued(self) -> np.ndarray:
+        """Events of the tracked catalog: those that last the minimum duration of the track
+        step (``event_qualified``, schema 0.2); every event in an earlier graph."""
+        ds = self._dataset
+        if self._has_open_days:
+            return np.flatnonzero(np.asarray(ds["event_qualified"].values, bool))
+        return np.arange(ds.sizes[EVENT_DIM])
+
     def check_catalog(self, catalog) -> None:
         """Check an ``object_tracked`` EventCatalog against this graph (ids, rows and metrics)."""
         require(catalog.granularity == "object_tracked", "not an object_tracked catalog")
@@ -560,7 +627,7 @@ class LineageGraph:
                 "catalog and graph come from different masks")
         require(self.provenance.run_id in catalog.provenance.parents,
                 "the catalog does not list this graph as a parent")
-        rows, ds = catalog.dataset, self._dataset
+        rows, ds = catalog.dataset, self._dataset.isel({EVENT_DIM: self._catalogued()})
         pairs = [("event_id", "event_number"), ("start", "event_start"), ("end", "event_end"),
                  ("n_exceedance_days", "event_active_days"),
                  ("n_joined_gap_days", "event_bridged_days")]
@@ -570,6 +637,12 @@ class LineageGraph:
             a, b = np.asarray(rows[row_name].values), np.asarray(ds[graph_name].values)
             same = (a.shape == b.shape) and bool(np.all((a == b) | (pd_isnull(a) & pd_isnull(b))))
             if not same:
+                raise InvariantError(f"catalog {row_name!r} differs from the graph")
+        keep = self._catalogued()
+        left, right, reason = (a[keep] for a in self._censoring())
+        for row_name, want in (("left_censored", left), ("right_censored", right),
+                               ("censor_reason", reason)):
+            if not np.array_equal(np.asarray(rows[row_name].values), want):
                 raise InvariantError(f"catalog {row_name!r} differs from the graph")
 
     def node_type_names(self) -> np.ndarray:
@@ -583,7 +656,8 @@ class LineageGraph:
         ds.attrs.update({
             "Conventions": CONVENTIONS,
             "xhw_schema": "LineageGraph",
-            "xhw_schema_version": SCHEMA_VERSIONS["LineageGraph"],
+            # a graph read from a file is written back with the version of that file
+            "xhw_schema_version": self.schema_version,
             "xhw_grid": self.grid.to_json(),
             "xhw_policy": self.policy.to_json(),
             "policy_id": self.policy.spec_id,
@@ -620,11 +694,37 @@ class LineageGraph:
             for name in names:
                 require(name in ds.data_vars and ds[name].dims == (dim,),
                         f"variable {name!r} is missing or not along {dim!r}")
+        # the variables of schema 0.2 go together and follow the declared version
+        if parse_version(self.schema_version)[1] < 2:
+            held = [name for name in _V02_VARS if name in ds.variables]
+            require(not held, f"a LineageGraph of schema {self.schema_version} cannot hold "
+                    f"{held}", SchemaError)
+        else:
+            missing = [name for name in _V02_VARS if name not in ds.data_vars]
+            require(not missing, f"a LineageGraph of schema {self.schema_version} needs "
+                    f"{missing}", SchemaError)
+        for name in _OPEN_VARS:
+            if name in ds.data_vars:
+                require(ds[name].dims == (EVENT_DIM,) and ds[name].dtype.kind in "iu",
+                        f"{name!r} must be integer along {EVENT_DIM!r}", SchemaError)
+        for name in _BRANCH_OPEN_VARS:
+            if name in ds.data_vars:
+                require(ds[name].dims == (BRANCH_DIM,) and ds[name].dtype.kind in "iu",
+                        f"{name!r} must be integer along {BRANCH_DIM!r}", SchemaError)
+        if "event_qualified" in ds.data_vars:
+            require(ds["event_qualified"].dims == (EVENT_DIM,)
+                    and ds["event_qualified"].dtype == bool
+                    and is_int(ds["event_qualified"].attrs.get("min_duration_days"))
+                    and ds["event_qualified"].attrs["min_duration_days"] >= 1,
+                    "'event_qualified' must be boolean along the events and record "
+                    "min_duration_days", SchemaError)
         if "object_intensity_mean" in ds:
             for name in ("object_intensity_valid_cells", "object_intensity_valid_measure"):
                 require(name in ds and ds[name].dims == (OBJECT_DIM,),
                         f"missing required intensity support variable {name!r} "
                         "(LineageGraph schema 0.1)", SchemaError)
+        if not self._has_open_days:
+            _check_window_censoring(ds, self.window_start, self.window_end)
         check_serializable_attrs("dataset", ds.attrs)
         for name, var in ds.variables.items():
             check_serializable_attrs(f"variable {name!r}", var.attrs)
@@ -692,6 +792,44 @@ class LineageGraph:
                   "a link leads to an event that did not absorb the source event")
             check(_reaches(event, v["branch_spacetime_event"][branch - 1], merged),
                   "the event of a branch did not absorb the events of its nodes")
+        # censoring of the events: window edge or open days; 0.1 graphs: window only
+        w0, w1 = np.datetime64(self.window_start, "ns"), np.datetime64(self.window_end, "ns")
+        e_start, e_end = v["event_start"], v["event_end"]
+        if self._has_open_days:
+            o_left, o_right = v["event_open_days_left"], v["event_open_days_right"]
+            check((o_left >= 0) & (o_right >= 0), "negative open days")
+            day = np.timedelta64(1, "D")
+            check(e_start - o_left * day >= w0, "open days before the window start")
+            check(e_end + o_right * day <= w1, "open days after the window end")
+        else:
+            o_left = o_right = np.zeros(k, np.int64)
+        check(v["event_left_censored"] == ((e_start == w0) | (o_left > 0)),
+              "event_left_censored != window start or open days")
+        check(v["event_right_censored"] == ((e_end == w1) | (o_right > 0)),
+              "event_right_censored != window end or open days")
+        nb = v["branch_number"].size
+        check(v["branch_number"] == np.arange(1, nb + 1), "branch_number is not 1..n in order")
+        for name in ("branch_link_parent", "branch_link_child", "object_branch"):
+            check((v[name] >= 1) & (v[name] <= nb), f"{name} outside the branches")
+        if self._has_open_days:    # free ends of the branches and qualified events
+            b_start, b_end = v["branch_start"], v["branch_end"]
+            bl, br = v["branch_open_days_left"], v["branch_open_days_right"]
+            numbers = v["branch_number"]
+            has_parent = np.isin(numbers, v["branch_link_child"])
+            has_child = np.isin(numbers, v["branch_link_parent"])
+            day = np.timedelta64(1, "D")
+            check((bl >= 0) & (br >= 0), "negative branch open days")
+            check(~has_parent | (bl == 0), "open days at a branch start fixed by a split/merge")
+            check(~has_child | (br == 0), "open days at a branch end fixed by a split/merge")
+            check(b_start - bl * day >= w0, "branch open days before the window start")
+            check(b_end + br * day <= w1, "branch open days after the window end")
+            check(v["branch_left_censored"] == ((b_start == w0) | (bl > 0)),
+                  "branch_left_censored != window start or open days")
+            check(v["branch_right_censored"] == ((b_end == w1) | (br > 0)),
+                  "branch_right_censored != window end or open days")
+            minimum = int(self._dataset["event_qualified"].attrs["min_duration_days"])
+            check(v["event_qualified"] == (v["event_duration_days"] >= minimum),
+                  "event_qualified != event_duration_days >= the track minimum")
         if "object_intensity_mean" in v:
             count, weight = v["object_intensity_valid_cells"], v["object_intensity_valid_measure"]
             check(np.isfinite(count) & (count >= 0) & (count <= v["object_cells"])
@@ -716,12 +854,113 @@ class LineageGraph:
         expected = build_lineage(objects, policy=self.policy, analysis_mode=self.analysis_mode,
                                  merge_rule=self.merge_rule, provenance=self.provenance)
         a, b = self._dataset, expected._dataset
-        for name in (*_TRANSITION_VARS, *_NODE_VARS):
+        names = [*_TRANSITION_VARS, *_NODE_VARS]
+        if self._has_open_days:          # a 0.1 graph keeps the window censoring only
+            names += [*_V02_VARS, "event_left_censored", "event_right_censored",
+                      "branch_left_censored", "branch_right_censored"]
+            stored = int(a["event_qualified"].attrs["min_duration_days"])
+            if stored != _track_min_days(objects):
+                raise InvariantError(f"event_qualified records a minimum of {stored} days, not "
+                                     "the one of the track step of the objects")
+        for name in names:
             if not np.array_equal(np.asarray(a[name].values), np.asarray(b[name].values)):
                 raise InvariantError(f"{name!r} differs from the graph rebuilt from the objects")
 
 
 # --- build -----------------------------------------------------------------------------------
+
+
+def _open_days_as_integers(ds: xr.Dataset) -> xr.Dataset:
+    """`ds` with its open-days variables as integer days, as written."""
+    # xarray before 2025 decodes ``units: days`` as timedelta on reading; the open days are
+    # integer counts of days
+    decoded = [name for name in (*_OPEN_VARS, *_BRANCH_OPEN_VARS)
+               if name in ds.data_vars and ds[name].dtype.kind == "m"]
+    day = np.timedelta64(1, "D")
+    for name in decoded:
+        values = np.asarray(ds[name].values)
+        whole = ~np.isnat(values)
+        whole[whole] = values[whole] % day == np.timedelta64(0, "ns")
+        require(bool(whole.all()), f"{name!r} must hold whole days", SchemaError)
+    return ds.assign({name: (ds[name].dims, (ds[name].values // day).astype(np.int64),
+                             {"units": "days", **ds[name].attrs}) for name in decoded})
+
+
+def _check_window_censoring(ds: xr.Dataset, window_start: str, window_end: str) -> None:
+    """A graph without open days (schema 0.1) is censored by the window only: the flags of its
+    events and branches must say exactly that, or its catalog would contradict them."""
+    # the window is written to the second and the flags were marked by position: compare at
+    # the precision of the window, or a daily axis with a fraction of a second would fail
+    bounds = (("left", "start", np.datetime64(window_start)),
+              ("right", "end", np.datetime64(window_end)))
+    for kind in ("event", "branch"):
+        for side, edge, bound in bounds:
+            flags = np.asarray(ds[f"{kind}_{side}_censored"].values, bool)
+            edges = np.asarray(ds[f"{kind}_{edge}"].values).astype(bound.dtype) == bound
+            require(np.array_equal(flags, edges),
+                    f"{kind}_{side}_censored of a LineageGraph without open days must mark "
+                    "the window edge only", SchemaError)
+
+
+def _as_declared(ds: xr.Dataset, version: str) -> xr.Dataset:
+    """The graph with the variables of its declared schema version: those of that version are
+    required, those of later versions are not part of it and are left out, so the version, the
+    censoring and the tracked catalog follow what the file declares (0.1: window censoring;
+    0.2: open days of events and branches, and qualified events)."""
+    if parse_version(version)[1] < 2:      # also when they come as coordinates
+        return ds.drop_vars([name for name in _V02_VARS if name in ds.variables])
+    missing = [name for name in _V02_VARS if name not in ds.data_vars]
+    require(not missing, f"a LineageGraph of schema {version} needs {missing}", SchemaError)
+    return ds
+
+
+def _track_min_days(objects: ObjectField) -> int:
+    """Minimum duration (days) of the track step of the recipe of `objects`; 1 when the
+    objects were not tracked (ingested, or a recipe without a track step)."""
+    recipe = objects.recipe
+    if recipe is None or not recipe.has_track:
+        return 1
+    return int(recipe.steps[-1].min_duration_days or 1)
+
+
+def _open_days(objects: ObjectField, labels: np.ndarray, table, event: np.ndarray,
+               merged: np.ndarray, start: np.ndarray, end: np.ndarray, gap: int):
+    """Days open for missing data next to the ends of every event.
+
+    For the last day e of event i, C_e are the cells of the objects of the event that day (in
+    monitoring, those of the events it absorbed too). Walking e+1, e+2, ...: a day is open if
+    some cell of C_e has no data (``valid`` of the objects is False); the walk stops after more
+    than `gap` days in a row without an open day, or at the end of the source (in monitoring,
+    the cut). The result is the distance from e to the last open day (0 if none). The same
+    backwards from the first day. Reads the ``valid`` layer as the flat view of `labels`, one
+    day at a time (no copy unless its dims are not in (time, spatial) order)."""
+    g = objects.grid
+    valid = np.asarray(objects.dataset["valid"].transpose(g.time_dim, *g.spatial_dims).values)
+    if g.support == "line":
+        valid = valid[:, None, :]
+    valid = flat(valid)
+    T, k = labels.shape[0], start.size
+    left, right = np.zeros(k, np.int64), np.zeros(k, np.int64)
+
+    def walk(cells: np.ndarray, d0: int, step: int) -> int:
+        last, run, d = d0, 0, d0 + step
+        while 0 <= d < T:
+            if not valid[d][cells].all():
+                last, run = d, 0
+            else:
+                run += 1
+                if run > gap:
+                    break
+            d += step
+        return abs(last - d0)
+
+    for i in range(k):
+        for d0, step, out in ((int(end[i]), 1, right), (int(start[i]), -1, left)):
+            nodes = np.arange(table.base[d0], table.base[d0 + 1])
+            mine = nodes[_reaches(event[nodes], np.full(nodes.size, i + 1), merged)]
+            cells = np.isin(labels[d0], table.label[mine])
+            out[i] = walk(cells, d0, step)
+    return left, right
 
 
 def _field_values(field, objects: ObjectField) -> np.ndarray:
@@ -858,6 +1097,10 @@ def build_lineage(objects: ObjectField, *, policy: LinkPolicy | None = None,
     require(isinstance(policy, LinkPolicy), "policy must be a LinkPolicy")
     mode = objects.analysis_mode if analysis_mode is None else analysis_mode
     check_choice("analysis_mode", mode, ("retrospective", "monitoring"))
+    # the objects carry no BaselineSpec: only monitoring objects (whose baseline was checked
+    # when they were built or ingested) may feed a monitoring graph
+    require(mode == "retrospective" or objects.analysis_mode == "monitoring",
+            "a monitoring lineage needs objects built in monitoring mode")
     check_choice("merge_rule", merge_rule, MERGE_RULES)
     g, ods = objects.grid, objects.dataset
     labels, weights, unit, table = field_arrays(objects)
@@ -988,6 +1231,41 @@ def build_lineage(objects: ObjectField, *, policy: LinkPolicy | None = None,
     ds["branch_link_child"] = (BRANCH_LINK_DIM, link_pairs[:, 1].astype(np.int32))
     ds["event_n_branches"] = (EVENT_DIM, lm.union_counts(e0, branch, k, parent))
     ds["event_merged_into"] = (EVENT_DIM, merged[1:].astype(np.int32))
+    # censoring by missing data next to the ends of the events; branches unchanged
+    first = np.searchsorted(times, ds["event_start"].values)
+    last = np.searchsorted(times, ds["event_end"].values)
+    open_left, open_right = _open_days(objects, labels, table, event, merged, first, last,
+                                       int(policy.max_gap_days))
+    for name, values in zip(_OPEN_VARS, (open_left, open_right)):
+        ds[name] = (EVENT_DIM, values, {"units": "days", "long_name": _OPEN_LONG_NAMES[name]})
+    ds["event_left_censored"] = (EVENT_DIM, np.asarray(ds["event_left_censored"].values)
+                                 | (open_left > 0))
+    ds["event_right_censored"] = (EVENT_DIM, np.asarray(ds["event_right_censored"].values)
+                                  | (open_right > 0))
+    # the free ends of the branches (no parent branch at the start, no child at the end) are
+    # censored by missing data like the ends of an event; an end fixed by a split or a merge is
+    # structural and stays known
+    b_first = np.searchsorted(times, ds["branch_start"].values)
+    b_last = np.searchsorted(times, ds["branch_end"].values)
+    b_left, b_right = _open_days(objects, labels, table, branch, np.zeros(nb + 1, np.int64),
+                                 b_first, b_last, int(policy.max_gap_days))
+    numbers = np.arange(1, nb + 1)
+    b_left = np.where(np.isin(numbers, link_pairs[:, 1]), 0, b_left)
+    b_right = np.where(np.isin(numbers, link_pairs[:, 0]), 0, b_right)
+    for name, values in zip(_BRANCH_OPEN_VARS, (b_left, b_right)):
+        ds[name] = (BRANCH_DIM, values,
+                    {"units": "days", "long_name": _BRANCH_OPEN_LONG_NAMES[name]})
+    ds["branch_left_censored"] = (BRANCH_DIM, np.asarray(ds["branch_left_censored"].values)
+                                  | (b_left > 0))
+    ds["branch_right_censored"] = (BRANCH_DIM, np.asarray(ds["branch_right_censored"].values)
+                                   | (b_right > 0))
+    # an event shorter than the minimum duration of the recipe's track step is marked, not
+    # removed: object tracking keeps its patches without a track_id, and the tracked catalog
+    # leaves it out
+    minimum = _track_min_days(objects)
+    ds["event_qualified"] = (EVENT_DIM, np.asarray(ds["event_duration_days"].values) >= minimum,
+                             {"long_name": "event lasts the minimum duration of the track step",
+                              "min_duration_days": minimum})
 
     if provenance is None:
         provenance = Provenance.new(parents=(objects.provenance.run_id,), steps=(ProcessingStep(

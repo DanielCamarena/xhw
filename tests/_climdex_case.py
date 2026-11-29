@@ -24,7 +24,7 @@ DIVERGENT = YEAR_EDGE | FEB29_WINDOWS
 def make_inputs() -> pd.DataFrame:
     rng = np.random.default_rng(SEED)
     dates = pd.date_range(START, END, freq="D")
-    phase = 2 * np.pi * (dates.dayofyear.to_numpy() - 15) / 365.25
+    phase = 2 * np.pi * (dates.day_of_year.to_numpy() - 15) / 365.25
     noise = np.zeros((dates.size, 2))
     for i in range(1, dates.size):                    # AR(1), phi = 0.7
         noise[i] = 0.7 * noise[i - 1] + rng.normal(0, [2.0, 1.5])

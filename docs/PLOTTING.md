@@ -26,7 +26,7 @@ import numpy as np
 import xhw
 
 sys.path.insert(0, "examples")               # the tutorial helpers are not installed
-from _data import synthetic_inputs           # noqa: E402
+from synthetic_data import synthetic_inputs  # noqa: E402
 
 raw, grid, baseline, definition = synthetic_inputs()
 prepared = xhw.interpolate_gaps(raw, variable="sst", grid=grid, max_days=2,
@@ -204,7 +204,7 @@ intensity, and the number of occupied days per cell.
 
 ![Synthetic Peru event metrics](assets/synthetic_peru/metrics.png)
 
-The largest spacetime event of the synthetic Peru field (392 calendar days). The map counts
+The largest spacetime event of the synthetic Peru field (395 calendar days). The map counts
 occupied days of this event, not an annual frequency. For volumes, size is in km³ and
 intensity is volume-weighted.
 

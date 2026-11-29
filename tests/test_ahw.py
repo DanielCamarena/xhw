@@ -238,6 +238,20 @@ def test_missing_component_value_invalidates_the_joint_day():
     assert membership(mask) == []
 
 
+@pytest.mark.parametrize("component", ["tx", "tn"])
+@pytest.mark.parametrize("bad", [np.inf, -np.inf])
+def test_nonfinite_component_value_invalidates_the_joint_day_like_nan(component, bad):
+    # +-inf in either component is missing (bit 2), never a hot day or night. Without
+    # the rule, +inf on day 2 would make days 1-3 a joint event.
+    tx, tn = [26, 31, 31, 31, 26], [18, 21, 21, 21, 18]
+    {"tx": tx, "tn": tn}[component][2] = bad
+    ds = combined(tx, tn).dataset
+    assert ds["valid"].values.tolist() == [True, True, False, True, True]
+    assert ds["invalid_reason"].values.tolist() == [0, 0, 2, 0, 0]
+    assert not ds["exceedance"].values[2]
+    assert membership(combined(tx, tn)) == []
+
+
 def test_lag_pairs_the_hot_day_with_the_following_night():
     tx = [26, 31, 31, 31, 26, 26]
     tn = [18, 18, 21, 21, 21, 18]            # nights after days 1-3 are hot (TN of days 2-4)
@@ -392,3 +406,54 @@ def test_and_daily_detect_does_not_compute():
     with dask.config.set(scheduler=forbid):
         xhw.detect(lazy_ds, variable=("tx", "tn"), grid=g, definition=definition,
                    baseline_result=result)
+
+
+
+def test_a_lagged_mask_selected_at_its_end_is_refused():
+    """TN of D + 1 decides day D: after a selection that ends on D that value is gone, so the
+    last day would read as missing. Selecting the start is fine."""
+    ds, g = random_pair()
+    definition = txtn90(tn_lag=1)
+    mask = xhw.detect(ds, variable=("tx", "tn"), grid=g, definition=definition,
+                      baseline_result=line_result(definition, ds, g))
+    times = mask.dataset["time"].values
+
+    def selected(start, end):
+        return xhw.XMask.from_dataset(mask.dataset.sel(time=slice(start, end)), grid=mask.grid,
+                                      definition=mask.definition, baseline=mask.baseline,
+                                      provenance=mask.provenance)
+
+    cut = selected(times[0], times[100])
+    with pytest.raises(xhw.InvariantError, match="lagged"):
+        cut.check_invariants()
+    with pytest.raises(xhw.InvariantError, match="lagged"):
+        xhw.build_catalog(cut, analysis_mode="retrospective")
+    later = selected(times[100], times[-1])                # only the start is cut
+    later.check_invariants()
+    xhw.build_catalog(later, analysis_mode="retrospective")
+
+
+def test_a_lagged_mask_cut_at_its_end_is_refused_even_without_a_recorded_end():
+    """A mask detected by xHW 0.0.1 records no input_end; its valid last day still proves the
+    cut: detect leaves the lagged last day invalid."""
+    ds, g = random_pair()
+    definition = txtn90(tn_lag=1)
+    mask = xhw.detect(ds, variable=("tx", "tn"), grid=g, definition=definition,
+                      baseline_result=line_result(definition, ds, g))
+
+    def undated(data):
+        data = data.copy()
+        for name in ("event_membership", "joined_gap"):
+            for key in ("input_start", "input_end"):
+                data[name].attrs.pop(key, None)
+        return xhw.XMask.from_dataset(data, grid=mask.grid, definition=mask.definition,
+                                      baseline=mask.baseline, provenance=mask.provenance)
+
+    whole = undated(mask.dataset)                           # not cut: still catalogued
+    whole.check_invariants()
+    xhw.build_catalog(whole, analysis_mode="retrospective")
+    member = mask.dataset["event_membership"].values
+    day = max(i for i in range(50, 200) if not member[i].any())   # no event is cut there
+    cut = undated(mask.dataset.isel(time=slice(0, day + 1)))
+    with pytest.raises(xhw.InvariantError, match="lagged"):
+        xhw.build_catalog(cut, analysis_mode="retrospective")

@@ -18,6 +18,9 @@ from ._schema import (
     SCHEMA_VERSIONS,
     check_schema_version,
     check_serializable_attrs,
+    day_after_iso,
+    instant_key,
+    parse_version,
     require,
     temperature_units,
 )
@@ -116,6 +119,20 @@ def component_series(ds: xr.Dataset, definition: DefinitionSpec, time_dim: str,
     """
     if definition.combination != "and_daily":
         return [{n: columns(ds[n], time_dim, spatial_dims) for n in names}]
+    lag = max(c.lag_days for c in definition.components)
+    end = ds["event_membership"].attrs.get("input_end") if "event_membership" in ds else None
+    recorded_cut = end is not None and instant_key(end) > instant_key(ds[time_dim].values[-1])
+    # detect leaves the last `lag` days invalid (their lagged value lies after the data); a
+    # valid day there proves a cut even on a mask that records no end (xHW 0.0.1)
+    valid_tail = bool(lag and "valid" in ds and ds["valid"].isel({time_dim: slice(-lag, None)})
+                      .any().item())
+    if lag and (recorded_cut or valid_tail):
+        # the value of D + lag lies after the selection: it decided the membership of D but
+        # is no longer here, so the last days would read as missing
+        raise InvariantError(
+            f"this TX+TN mask was selected after detect at its end, but a component is lagged "
+            f"by {lag} day(s): the last days need component values after the selection. Select "
+            "the days before detecting, or keep the lagged days in the selection")
     out = []
     for i, comp in enumerate(definition.components):
         out.append({n: lead(columns(ds[n].isel({COMPONENT: i}), time_dim, spatial_dims).astype(
@@ -137,6 +154,9 @@ class XMask:
     definition: DefinitionSpec
     baseline: BaselineSpec
     provenance: Provenance
+    #: schema version of the product: the one of this package for a built result, the one of
+    #: the file for a read one (rewriting it keeps that label)
+    schema_version: str = SCHEMA_VERSIONS["XMask"]
 
     # -- construction -------------------------------------------------------------------
 
@@ -150,17 +170,27 @@ class XMask:
         baseline: BaselineSpec | None = None,
         provenance: Provenance | None = None,
         copy: bool = False,
+        input_end: str | np.datetime64 | None = None,
     ) -> XMask:
         """Validate structure (without computing data) and build an immutable mask.
 
-        Pass the four specs to build a new mask, or none of them to read a dataset produced by
-        `to_dataset` (schema policy and identifier integrity are then enforced). `copy=True`
-        also copies numpy data to isolate the mask from the caller's arrays.
+        Pass the four specs to build a new mask, or none of them to read a dataset produced
+        by `to_dataset` (schema policy and identifier integrity are then enforced).
+        `copy=True` also copies numpy data to isolate the mask from the caller's arrays.
+
+        `input_end` declares the last instant of the data the event membership was decided with
+        (ISO string or datetime64; at least the mask's last day), for a mask built by hand: it
+        is written as the attribute ``input_end`` of ``event_membership`` and ``joined_gap``,
+        which `detect` records itself. Monitoring products require it. A mask that
+        already records another value is rejected: a mask detected by xHW 0.0.1 is not
+        declared, it is detected again.
         """
         require(isinstance(ds, xr.Dataset), "expected an xarray.Dataset")
         given = [grid, definition, baseline, provenance]
+        version = SCHEMA_VERSIONS["XMask"]
         if all(spec is None for spec in given):
             check_entity(ds, "XMask")
+            version = str(ds.attrs["xhw_schema_version"])
             grid = GridSpec.from_dict(load_attr_json(ds, "xhw_grid"))
             definition = DefinitionSpec.from_dict(load_attr_json(ds, "xhw_definition"))
             baseline = BaselineSpec.from_dict(load_attr_json(ds, "xhw_baseline"))
@@ -175,7 +205,12 @@ class XMask:
         require(isinstance(provenance, Provenance), "provenance must be Provenance")
         ds = strip_xhw_attrs(ds.copy(deep=True) if copy else ds)
         _check_structure(ds, grid, definition)
-        return cls(read_only(ds), grid, definition, baseline, provenance)
+        if input_end is not None:
+            ds = _declare_input_end(ds, grid, input_end)
+            # the declared end is an attribute of the current schema
+            if parse_version(version)[1] < parse_version(SCHEMA_VERSIONS["XMask"])[1]:
+                version = SCHEMA_VERSIONS["XMask"]
+        return cls(read_only(ds), grid, definition, baseline, provenance, schema_version=version)
 
     # -- access -------------------------------------------------------------------------
 
@@ -216,7 +251,7 @@ class XMask:
         ds.attrs.update({
             "Conventions": CONVENTIONS,
             "xhw_schema": "XMask",
-            "xhw_schema_version": SCHEMA_VERSIONS["XMask"],
+            "xhw_schema_version": self.schema_version,
             "xhw_grid": self.grid.to_json(),
             "xhw_definition": self.definition.to_json(),
             "xhw_baseline": self.baseline.to_json(),
@@ -276,11 +311,16 @@ class XMask:
                 with np.errstate(invalid="ignore"):
                     expected &= _compare(d.comparator, s["temperature"], s["threshold"])
             check((exc == expected) | ~valid, f"exceedance != temperature {d.comparator} threshold")
+        cut_start, cut_end = cut_edges(ds, g)
+        last = mem.shape[0] - 1
         for col in range(mem.shape[1]):
             for start, end in runs(mem[:, col]):
-                if end - start + 1 < d.min_duration_days:
+                # a run cut by a selection of days after `detect` keeps its membership: it may
+                # be shorter and start or end on a gap day at that edge
+                left, right = cut_start and start == 0, cut_end and end == last
+                if end - start + 1 < d.min_duration_days and not (left or right):
                     problems.append(f"membership run shorter than min_duration at location {col}")
-                if not (exc[start, col] and exc[end, col]):
+                if not ((exc[start, col] or left) and (exc[end, col] or right)):
                     problems.append(f"event does not start/end on exceedance at location {col}")
             for start, end in runs(gap[:, col]):
                 if end - start + 1 > d.max_gap_days:
@@ -359,3 +399,123 @@ def _check_structure(ds: xr.Dataset, grid: GridSpec, definition: DefinitionSpec)
     check_serializable_attrs("dataset", ds.attrs)
     for name, var in ds.variables.items():
         check_serializable_attrs(f"variable {name!r}", var.attrs)
+
+
+def cut_edges(ds: xr.Dataset, grid: GridSpec) -> tuple[bool, bool]:
+    """Whether the membership was decided with days before the first day and after the last
+    day of `ds` (attributes ``input_start``/``input_end`` of ``event_membership``, written by
+    `detect`): the mask is a selection of days of a longer detection."""
+    attrs, times = ds["event_membership"].attrs, ds[grid.time_dim].values
+    start, end = attrs.get("input_start"), attrs.get("input_end")
+    return (start is not None and instant_key(start) < instant_key(times[0]),
+            end is not None and instant_key(end) > instant_key(times[-1]))
+
+
+def _declare_input_end(ds: xr.Dataset, grid: GridSpec, input_end) -> xr.Dataset:
+    """`ds` with ``input_end`` on the persistence layers (`XMask.from_dataset`)."""
+    require(isinstance(input_end, (str, np.datetime64)),
+            "input_end must be an ISO string or a numpy datetime64")
+    try:
+        instant_key(input_end)                    # exact, also for strings beyond 2262
+    except ValueError as exc:
+        raise ValidationError(f"input_end {input_end!r} is not a date") from exc
+    end = input_end if isinstance(input_end, str) else str(np.datetime_as_string(input_end))
+    last = ds[grid.time_dim].values[-1]
+    require(instant_key(end) >= instant_key(last),
+            f"input_end {end} is before the last day of the mask "
+            f"({np.datetime_as_string(last, unit='s')}): the membership of that day was decided "
+            "with it")
+    for name in ("event_membership", "joined_gap"):
+        recorded = ds[name].attrs.get("input_end")
+        require(recorded is None or instant_key(recorded) == instant_key(end),
+                f"{name} already records input_end {recorded}; it cannot be declared again as "
+                f"{end}")
+    return ds.assign({name: ds[name].copy(deep=False).assign_attrs(input_end=end)
+                      for name in ("event_membership", "joined_gap")})
+
+
+def check_monitoring_inputs(mask: XMask) -> None:
+    """What a monitoring product needs of its mask: nothing it holds may depend on data after
+    its window.
+
+    - The baseline is available before the first day (`BaselineSpec.available_before`).
+    - The event membership was detected with data that ended by the last day (attribute
+      ``input_end`` that `detect` writes): selecting the window after detecting on a longer
+      series keeps memberships decided by later days.
+    - Days filled by `interpolate_gaps` were interpolated with data that ended by the last day
+      of the window (attribute ``input_end`` of ``filled``): a gap before the window end must
+      not be filled with a later value. Interpolate only the data available at the window end.
+    A ``filled`` layer not made by `interpolate_gaps` carries no such record; it stays the
+    caller's responsibility.
+    """
+    g, ds = mask.grid, mask.dataset
+    times = ds[g.time_dim].values
+    require(mask.baseline.available_before(times[0]),
+            "monitoring requires a baseline available before the window; a "
+            "dynamic baseline must be fitted with fit_mode='causal'")
+    detected = membership_input_end(mask)
+    require(detected != UNKNOWN, "the event membership does not record the end of the data it "
+                                 "was decided with (attribute 'input_end'): run detect again "
+                                 "for monitoring (a mask detected by xHW 0.0.1), or declare "
+                                 "it on a mask built by hand with "
+                                 "XMask.from_dataset(..., input_end=...)")
+    require(instant_key(detected) <= instant_key(times[-1]),
+            f"the event membership was detected with data up to {detected}, after the window "
+            f"end {np.datetime_as_string(times[-1], unit='s')}: in monitoring, detect only the "
+            "data available at the window end, do not select the window afterwards")
+    if "filled" not in ds.variables or ds["filled"].attrs.get("xhw_step") != "interpolate_gaps":
+        return
+    end = ds["filled"].attrs.get("input_end")
+    require(end is not None, "the gaps were interpolated without recording the end of the "
+                             "data used; run interpolate_gaps again for monitoring")
+    require(instant_key(end) <= instant_key(times[-1]),
+            f"the gaps were interpolated with data up to {end}, after the window end "
+            f"{np.datetime_as_string(times[-1], unit='s')}: in monitoring, interpolate only the "
+            "data available at the window end")
+
+
+#: values of an input bound that is not known (no record) or never satisfied
+UNKNOWN, NEVER = "unknown", "never"
+
+
+def latest(*instants: str) -> str:
+    """The latest of ISO instants; UNKNOWN or NEVER win (a bound that cannot be met)."""
+    for marker in (UNKNOWN, NEVER):
+        if marker in instants:
+            return marker
+    return max(instants, key=instant_key)
+
+
+def baseline_available_from(baseline: BaselineSpec) -> str:
+    """First instant at which `baseline` uses no later data (ISO), or NEVER for a retrospective
+    dynamic baseline: the exclusive bound of `BaselineSpec.available_before`."""
+    if baseline.fit_mode == "retrospective" and baseline.method != "fixed_climatology":
+        return NEVER
+    limit = (baseline.available_until if baseline.fit_mode == "causal"
+             else baseline.reference_period[1])
+    return day_after_iso("limit", limit)
+
+
+def membership_input_end(mask: XMask) -> str:
+    """End of the data read to decide the event membership (ISO; attribute ``input_end`` of
+    ``event_membership``, which `detect` writes), or UNKNOWN when it is not recorded: a mask
+    detected by xHW 0.0.1 or built by hand without declaring it. The provenance cannot tell
+    them apart (it may be supplied by the caller), so both are undated."""
+    ds = mask.dataset
+    end = ds["event_membership"].attrs.get("input_end")
+    if end is None:
+        return UNKNOWN
+    bridged = ds["joined_gap"].attrs.get("input_end")   # both layers were decided together
+    return latest(str(end), *([] if bridged is None else [str(bridged)]))
+
+
+def mask_inputs_end(mask: XMask) -> str:
+    """Last instant of data the mask may depend on (ISO): the latest of its last day, the end
+    of the data `detect` read (`membership_input_end`) and, if its gaps were filled by
+    `interpolate_gaps`, the end of the data the interpolation read; UNKNOWN if one of them was
+    not recorded. The baseline is bounded apart."""
+    g, ds = mask.grid, mask.dataset
+    ends = [str(np.datetime_as_string(ds[g.time_dim].values[-1])), membership_input_end(mask)]
+    if "filled" in ds.variables and ds["filled"].attrs.get("xhw_step") == "interpolate_gaps":
+        ends.append(ds["filled"].attrs.get("input_end", UNKNOWN))
+    return latest(*ends)

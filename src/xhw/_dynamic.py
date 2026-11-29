@@ -10,8 +10,6 @@ sampling excludes filled observations. Baseline fitting requires whole time seri
 
 from __future__ import annotations
 
-import warnings
-
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -30,7 +28,9 @@ from ._baseline import (
     _window_indices,
     _year_sets,
     doy_positions,
+    located_domain,
 )
+from ._errors import XHWDataQualityWarning, warn
 from ._mask import ON_SCALE
 from ._schema import parse_iso_utc, require
 from ._specs import NUMPY_PERCENTILE_METHOD, ProcessingStep, Provenance, dynamic_params
@@ -180,9 +180,12 @@ def _shifting(values, plan, rows, targets):
                 counted += observed[:, sel].sum(axis=1) >= 0.5 * (years == y).sum()
         clim = _climatology(np.where(in_window, values, np.nan), plan, in_window)
         enough = counted >= min_years
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)  # cells without data -> NaN
-            level = np.where(enough, np.nanmean(clim, axis=1), np.nan)
+        # cells without data -> NaN, without np.nanmean's warning: catch_warnings is not
+        # thread-safe and this runs inside Dask threads (_baseline._stats)
+        n_clim = (~np.isnan(clim)).sum(axis=1)
+        mean = np.divide(np.where(np.isnan(clim), 0.0, clim).sum(axis=1), n_clim,
+                         out=np.full(n, np.nan), where=n_clim > 0)  # = np.nanmean
+        level = np.where(enough, mean, np.nan)
         here = np.flatnonzero(years[targets] == year)
         pos = plan["hobday_pos"][targets[here]] - 1
         trend[:, here] = level[:, None]
@@ -473,7 +476,15 @@ def fit_dynamic(ds, *, names, units, steps, grid, baseline, definition, provenan
     require(definition.threshold_kind == "percentile",
             "dynamic baselines need a percentile threshold ")
     require(baseline.leap_day_policy != "not_applicable",
-            "dynamic baselines need a day-of-year axis for the residual percentile ")
+            "dynamic baselines need a day-of-year axis for the residual percentile")
+    if baseline.method == "gam" and baseline.fit_mode == "causal":
+        # warn, do not reject
+        warn(
+            "gam in causal mode: penalised splines bend at the end of the data, so the "
+            "reference near available_until may move when later data arrive (a 3-year cutoff "
+            "vintage moved it up to 0.43 degC from the retrospective fit in OISST). For "
+            "causal or operational use prefer 'detrended' or 'state_space'.",
+            XHWDataQualityWarning, stacklevel=4)   # fit_dynamic < _fit < fit_baseline
     p = dynamic_params(baseline)
     tdim = grid.time_dim
     times = ds[tdim].values
@@ -509,7 +520,7 @@ def fit_dynamic(ds, *, names, units, steps, grid, baseline, definition, provenan
                        if baseline.fit_mode == "causal" else int(days[-1])))
     pcts = ([c.percentile for c in definition.components]
             if definition.combination == "and_daily" else [definition.percentile])
-    domain = ds[grid.domain_mask]
+    domain = located_domain(ds, grid)
     fitted = []
     for name, pct in zip(names, pcts):
         filled = ds["filled"] if "filled" in ds else xr.zeros_like(ds[name], dtype=bool)
@@ -530,9 +541,11 @@ def fit_dynamic(ds, *, names, units, steps, grid, baseline, definition, provenan
         count = out[3]
         if count.chunks is None:
             inside = domain.broadcast_like(count).transpose(*count.dims).values
-            _quality_warnings(baseline, definition, pct, in_ref, True, count.values, inside)
+            _quality_warnings(baseline, definition, pct, in_ref, True, count.values, inside,
+                              stacklevel=4)
         else:
-            _quality_warnings(baseline, definition, pct, in_ref, True, None, None)
+            _quality_warnings(baseline, definition, pct, in_ref, True, None, None,
+                              stacklevel=4)
         fitted.append(out)
     combined = definition.combination == "and_daily"
     if combined:

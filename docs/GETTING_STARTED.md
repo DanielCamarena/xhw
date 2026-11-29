@@ -24,7 +24,7 @@ python examples/quickstart.py
 The first line should read:
 
 ```text
-xHW 0.0.1: known 10-day synthetic event detected
+xHW 0.1.0: known 10-day synthetic event detected
 ```
 
 The following xarray table contains event starts, ends, durations and maximum

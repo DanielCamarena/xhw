@@ -5,9 +5,9 @@
 
 Each input time stamp belongs to exactly one day of the target clock. ``instantaneous``
 samples (e.g. ERA5 ``t2m``) of day D are the stamps in [start, end); ``period_ending`` samples
-(ERA5 ``mx2t``/``mn2t``: extreme of the period ending at the stamp) are the stamps in (start,
-end]. Days with fewer valid samples than required are NaN; nothing is extrapolated and units
-are never converted.
+(ERA5 ``mx2t``/``mn2t``: extreme of the period ending at the stamp) are the stamps in
+(start, end]. Days with fewer valid samples than required are NaN; non-finite
+samples (+-inf as NaN) are missing; nothing is extrapolated and units are never converted.
 
 The processing step is written in the attributes of a companion variable ``<name>_n_samples``
 (valid samples per day), not in the temperature attributes. `fit_baseline` and `detect` use it
@@ -91,6 +91,8 @@ def aggregate_daily(ds: xr.Dataset, *, variable: str, statistic: str, sampling: 
     shift = (day_offset - input_offset).astype("timedelta64[ns]")
     if sampling == "period_ending":
         shift = shift - step
+    if da.dtype.kind in "fc":   # non-finite samples (NaN, +-inf) are missing samples
+        da = da.where(np.isfinite(da))
     shifted = da.assign_coords({time_dim: times + shift})
     counts = shifted.notnull().resample({time_dim: "1D"}).sum()
     values = getattr(shifted.resample({time_dim: "1D"}), statistic)(skipna=True)

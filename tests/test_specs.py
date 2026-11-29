@@ -6,6 +6,7 @@
 import dataclasses
 import re
 
+import numpy as np
 import pytest
 from _fixtures import SOURCE, baseline, f7_coastal_pair, grid, hobday, provenance, surface_grid
 
@@ -208,9 +209,86 @@ def test_coupling_normalizes_numeric_parameters():
     assert spec.spec_id == coupling().spec_id
 
 
-def test_initial_entity_schema_versions():
-    from xhw._schema import SCHEMA_VERSIONS
+# spec_id of CouplingSpec 0.1 recipes, computed before max_separation_days existed:
+# the new optional field must leave them unchanged.
+HISTORICAL_COUPLING_IDS = [
+    (dict(strategy="mask_first", spatial_rule="same_support", spatial_params=()),
+     "sha256:876af4ad48581ab1b0025bc9b0b79035273ae39aaa68e98656863037d7777afa"),
+    ({}, "sha256:030e22d7af2dee931a4355d0df2afa7b3361598774536fb6fa1fbc208d8e0fa7"),
+    (dict(strategy="mask_first", spatial_rule="coupling_grid",
+          spatial_params=(("grid", "g"), ("remap", "fractional_coverage"),
+                          ("binarization_threshold", 0.5))),
+     "sha256:08f575e99ba6a34db8876285dd3a35edc49ff41c256d904ad5afa8cd6b7a6963"),
+]
 
-    assert set(SCHEMA_VERSIONS.values()) == {"0.1"}
-    for spec in SPECS:
-        assert spec.to_dict()["schema_version"] == "0.1"
+
+@pytest.mark.parametrize(("overrides", "expected"), HISTORICAL_COUPLING_IDS)
+def test_coupling_historical_spec_ids_unchanged(overrides, expected):
+    assert coupling(**overrides).spec_id == expected
+
+
+def test_coupling_event_first_without_separation_builds_and_round_trips():
+    spec = coupling()
+    assert spec.strategy == "event_first"
+    assert spec.max_separation_days is None
+    assert xhw.CouplingSpec.from_json(spec.to_json()) == spec
+    assert "max_separation_days" in spec.to_dict()["fields"]
+
+
+def test_coupling_schema_0_1_without_field_is_read():
+    data = coupling().to_dict()
+    del data["fields"]["max_separation_days"]
+    data["schema_version"] = "0.1"
+    spec = xhw.CouplingSpec.from_dict(data)
+    assert spec.max_separation_days is None
+    assert spec.spec_id == "sha256:030e22d7af2dee931a4355d0df2afa7b3361598774536fb6fa1fbc208d8e0fa7"
+
+
+@pytest.mark.parametrize("value", [0, 3])
+def test_coupling_max_separation_days_enters_spec_id_and_round_trips(value):
+    spec = coupling(max_separation_days=value)
+    assert spec.spec_id != coupling().spec_id
+    back = xhw.CouplingSpec.from_json(spec.to_json())
+    assert back.max_separation_days == value
+    assert back.spec_id == spec.spec_id
+
+
+def test_coupling_max_separation_days_values_are_distinguished():
+    assert coupling(max_separation_days=0).spec_id != coupling(max_separation_days=3).spec_id
+
+
+def test_coupling_max_separation_days_accepts_a_numpy_integer():
+    spec = coupling(max_separation_days=np.int64(3))
+    assert type(spec.max_separation_days) is int
+    assert spec.spec_id == coupling(max_separation_days=3).spec_id
+    assert xhw.CouplingSpec.from_json(spec.to_json()) == spec
+
+
+@pytest.mark.parametrize("overrides", [
+    {"max_separation_days": -1},
+    {"max_separation_days": 1.5},
+    {"max_separation_days": True},
+    {"strategy": "mask_first", "max_separation_days": 0},
+    {"strategy": "mask_first", "spatial_rule": "same_support", "spatial_params": (),
+     "max_separation_days": 3},
+])
+def test_coupling_max_separation_days_rules(overrides):
+    with pytest.raises(xhw.ValidationError):
+        coupling(**overrides)
+
+
+
+@pytest.mark.parametrize("make, numpy_kwargs, python_kwargs", [
+    (hobday, {"min_duration_days": np.int64(5)}, {"min_duration_days": 5}),
+    (baseline, {"doy_window_days": np.int64(11), "min_samples": np.int32(30)},
+     {"doy_window_days": 11, "min_samples": 30}),
+    (coupling, {"lag_window_days": (np.int64(-5), np.int64(5)), "min_phase_days": np.int16(1)},
+     {"lag_window_days": (-5, 5), "min_phase_days": 1}),
+])
+def test_numpy_integers_give_the_spec_id_of_python_integers(make, numpy_kwargs, python_kwargs):
+    """The validators accept NumPy integers (is_int); their JSON, and so the spec_id, used to
+    fail with 'Object of type int64 is not JSON serializable'."""
+    spec, plain = make(**numpy_kwargs), make(**python_kwargs)
+    assert spec.spec_id == plain.spec_id
+    assert spec.to_json() == plain.to_json()
+    assert type(spec).from_json(spec.to_json()) == plain

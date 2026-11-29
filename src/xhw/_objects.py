@@ -25,7 +25,6 @@ daily patch) and ``track`` (one row per tracked object). Everything is eager.
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -33,13 +32,20 @@ import xarray as xr
 
 from . import _morph, _track
 from ._detect import persist_array
-from ._errors import InvariantError, NotSupportedError, SchemaError, XHWDataQualityWarning
+from ._errors import InvariantError, NotSupportedError, SchemaError, XHWDataQualityWarning, warn
 from ._mask import (
     MISSING_DATA,
+    NEVER,
+    UNKNOWN,
     XMask,
+    baseline_available_from,
     check_entity,
+    check_monitoring_inputs,
     check_stored_id,
+    instant_key,
+    latest,
     load_attr_json,
+    mask_inputs_end,
     read_only,
     strip_xhw_attrs,
 )
@@ -143,6 +149,59 @@ def make_table(labels: np.ndarray, weights: np.ndarray, lat: np.ndarray, lon: np
     return table, clat, clon, (tt, yy, xx, gid)
 
 
+#: attributes of ``object_area`` that bound the inputs of the areas
+AREA_BOUNDS = ("inputs_end", "baseline_available_from")
+#: version of the rules that computed them (attribute ``bounds_version``): bounds of an earlier
+#: version may hide later inputs (an ingested calibration was dated by its mask), so a monitoring
+#: calibration must carry this one and a nested calibration of another version is undated
+BOUNDS_VERSION = "2"
+
+
+def area_bounds(mask: XMask, calibration=None) -> dict[str, str]:
+    """Bounds of every input the areas of an ObjectField built on `mask` may depend on
+   : ``inputs_end``, the last instant of data (the mask, its interpolation and any
+    calibration sample), and ``baseline_available_from``, the first instant at which the
+    baselines involved use no later data, plus ``bounds_version``. A calibration array has no
+    dates (UNKNOWN), and so has an ObjectField whose bounds are missing or of another version."""
+    bounds = {"inputs_end": mask_inputs_end(mask),
+              "baseline_available_from": baseline_available_from(mask.baseline)}
+    other = dict.fromkeys(AREA_BOUNDS, UNKNOWN)
+    if calibration is None:
+        other = bounds
+    elif isinstance(calibration, ObjectField) and "object_area" in calibration.dataset:
+        nested = calibration.dataset["object_area"].attrs
+        if nested.get("bounds_version") == BOUNDS_VERSION:
+            other = {k: nested.get(k, UNKNOWN) for k in AREA_BOUNDS}
+        if calibration.origin != "xhw":         # labels made elsewhere: their days unknown
+            other["inputs_end"] = UNKNOWN
+    return {**{k: latest(bounds[k], other[k]) for k in AREA_BOUNDS},
+            "bounds_version": BOUNDS_VERSION}
+
+
+def check_calibration(calibration, start) -> None:
+    """In monitoring, a calibration ObjectField may only depend on data before the window
+    start `start` and on baselines available by then."""
+    require(calibration.origin == "xhw",
+            "in monitoring, the `calibration` ObjectField must be built by xHW: the labels of "
+            "ingested objects were made elsewhere and xHW cannot tell which days they used")
+    ds = calibration.dataset
+    attrs = ds["object_area"].attrs if "object_area" in ds else {}
+    current = attrs.get("bounds_version") == BOUNDS_VERSION
+    end = attrs.get("inputs_end", UNKNOWN) if current else UNKNOWN
+    since = attrs.get("baseline_available_from", UNKNOWN) if current else UNKNOWN
+    require(UNKNOWN not in (end, since),
+            "in monitoring, the `calibration` ObjectField must record the dates of its inputs; "
+            "this one was built before they were recorded (or with an earlier version of them) "
+            "or from an array of areas: run build_objects again on its mask")
+    require(since != NEVER and instant_key(since) <= instant_key(start),
+            "in monitoring, the `calibration` ObjectField depends on a baseline that uses data "
+            f"after the window start (available from {since})")
+    require(instant_key(end) < instant_key(start),
+            "in monitoring, the `calibration` ObjectField must end before the window, "
+            "including its interpolation and the sample it was calibrated with (its inputs end "
+            f"{end})")
+
+
 def _calibration_areas(calibration, unit: str) -> np.ndarray:
     """Patch areas of a frozen calibration sample: an ObjectField or an array of areas."""
     if isinstance(calibration, ObjectField):
@@ -161,6 +220,8 @@ def _cut(spec: MinArea, table: _track.Table, domain_weight: float, unit: str,
     """
     if spec.kind == "none":
         return 0.0
+    if spec.kind == "cells":            # compared with the cell count, not the measure
+        return float(spec.value)
     if spec.kind == "domain_fraction":
         return spec.value / 100.0 * domain_weight
     want = {"absolute_km": "m", "absolute_km3": "m3"}.get(spec.kind, "m2")
@@ -174,7 +235,7 @@ def _cut(spec: MinArea, table: _track.Table, domain_weight: float, unit: str,
         return spec.value * 1e9
     sample = table.area if sample is None else sample
     if sample.size == 0:
-        warnings.warn("min_area percentile: no patches in the reference sample; nothing is "
+        warn("min_area percentile: no patches in the reference sample; nothing is "
                       "discarded", XHWDataQualityWarning, stacklevel=3)
         return 0.0
     cut = float(np.percentile(sample, spec.value))
@@ -217,6 +278,9 @@ class ObjectField:
     origin: str
     final_after_days: int
     source_layer: str
+    #: schema version of the product: the one of this package for a built result, the one of
+    #: the file for a read one (rewriting it keeps that label)
+    schema_version: str = SCHEMA_VERSIONS["ObjectField"]
 
     @classmethod
     def _make(cls, ds: xr.Dataset, **fields) -> ObjectField:
@@ -247,7 +311,8 @@ class ObjectField:
             definition_id=ds.attrs["definition_id"], baseline_id=ds.attrs["baseline_id"],
             source_mask_run_id=ds.attrs["source_mask_run_id"], origin=ds.attrs["origin"],
             final_after_days=int(ds.attrs["final_after_days"]),
-            source_layer=ds.attrs["source_layer"])
+            source_layer=ds.attrs["source_layer"],
+            schema_version=str(ds.attrs["xhw_schema_version"]))
 
     # -- access -------------------------------------------------------------------------
 
@@ -271,7 +336,7 @@ class ObjectField:
         ds.attrs.update({
             "Conventions": CONVENTIONS,
             "xhw_schema": "ObjectField",
-            "xhw_schema_version": SCHEMA_VERSIONS["ObjectField"],
+            "xhw_schema_version": self.schema_version,
             "xhw_grid": self.grid.to_json(),
             "xhw_recipe": self.recipe.to_json() if self.recipe is not None else "",
             "xhw_provenance": self.provenance.to_json(),
@@ -464,18 +529,19 @@ def _delay(recipe: SpatialRecipe, mask: XMask) -> int:
 def build_objects(mask: XMask, *, recipe: SpatialRecipe | None = None,
                   analysis_mode: str = "retrospective", calibration=None,
                   provenance: Provenance | None = None) -> ObjectField:
-    """Run `recipe` (default: ``SpatialRecipe.default``) on `mask` and return the ObjectField.
+    """Run `recipe` (default: ``SpatialRecipe.default()``) on `mask` and return the ObjectField.
 
-    ``retrospective``: tracks are the connected components of the overlap graph and a
-    percentile minimum area uses every patch of the period. ``monitoring``: identities are
-    assigned forward and never rewritten, tracks shorter than the minimum duration are kept as
-    candidates (``track_qualified`` False) and ``final_after_days`` says after how many days a
-    day's result is definitive. A percentile minimum area must not use days that come later,
-    and the mask of a monitoring run starts after the baseline reference period, so it needs a
-    frozen `calibration` sample: an ObjectField (typically a retrospective run over the
-    reference period without area filter) or an array of patch areas in the cell-measure
-    units; it is also accepted in retrospective mode, where it replaces the patches of the
-    run. Computes the mask's data (objects are eager).
+    ``retrospective``: tracks are the connected components of the overlap graph and a percentile
+    minimum area uses every patch of the period. ``monitoring``: identities are assigned forward
+    and never rewritten, tracks shorter than the minimum duration are kept as candidates
+    (``track_qualified`` False) and ``final_after_days`` says after how many days a day's result
+    is definitive. A percentile minimum area must not use days that come later, and the mask of
+    a monitoring run starts after the baseline reference period, so it needs a frozen
+    `calibration` sample: an ObjectField (typically a retrospective run over the reference
+    period without area filter) whose inputs, as recorded in ``object_area``, end before the
+    window. In retrospective mode it may also be an array of patch areas in the
+    cell-measure units, and it replaces the patches of the run; an array has no dates, so
+    monitoring rejects it. Computes the mask's data (objects are eager).
     """
     require(isinstance(mask, XMask), "mask must be an XMask")
     recipe = recipe if recipe is not None else SpatialRecipe.default()
@@ -492,8 +558,14 @@ def build_objects(mask: XMask, *, recipe: SpatialRecipe | None = None,
     cells_lat, cells_lon = (None, None) if line else _morph.cell_coords(lat, lon, nz)
     geometry = _geometry(md, g, cells_lat, cells_lon)
     if analysis_mode == "monitoring":
-        require(mask.baseline.available_before(times[0]),
-                "monitoring requires a baseline available before the window ")
+        check_monitoring_inputs(mask)
+        if calibration is not None:                  # a frozen sample must precede the window
+            require(isinstance(calibration, ObjectField),
+                    "in monitoring, `calibration` must be an ObjectField (e.g. a retrospective "
+                    "run over the reference period): an array of areas has no dates, so it "
+                    "cannot be checked against the window; for a fixed cut use MinArea "
+                    "'cells', 'absolute_km2' or 'domain_fraction'")
+            check_calibration(calibration, times[0])
     weights, unit = cell_weights(md, g)
     flat_weights = weights.reshape(-1, weights.shape[-1])
     thickness = vertical_thickness(md, g)
@@ -507,6 +579,7 @@ def build_objects(mask: XMask, *, recipe: SpatialRecipe | None = None,
     eligible = valid | ((lift(np.asarray(md["invalid_reason"].transpose(*order).values))
                          == MISSING_DATA) & (definition.missing_policy == "as_non_exceedance"))
     labels = None
+    used = None                 # the calibration sample used, if any (its bounds are recorded)
     for step in recipe.steps:
         if step.op == "persist":
             membership, _ = persist_array(
@@ -530,25 +603,28 @@ def build_objects(mask: XMask, *, recipe: SpatialRecipe | None = None,
             if step.min_area.kind == "percentile":
                 if calibration is not None:
                     sample = _calibration_areas(calibration, unit)
+                    used = calibration
                 else:
                     require(analysis_mode == "retrospective",
                             "a percentile minimum area in monitoring mode needs a frozen "
                             "`calibration` sample (it cannot use later days)")
             cut = _cut(step.min_area, table, domain_weight, unit, sample)
             if cut > 0.0:
-                keep = table.area >= cut
+                size = table.cells if step.min_area.kind == "cells" else table.area
+                cut_unit = "cells" if step.min_area.kind == "cells" else unit
+                keep = size >= cut
                 if table.n and not keep.any():
-                    warnings.warn(
-                        f"min_area: the cut ({cut:.6g} {unit}) is larger than every patch "
-                        f"(largest {table.area.max():.6g}); no patch survives",
+                    warn(
+                        f"min_area: the cut ({cut:.6g} {cut_unit}) is larger than every patch "
+                        f"(largest {size.max():.6g}); no patch survives",
                         XHWDataQualityWarning, stacklevel=2)
                 elif table.n and (table.n - int(keep.sum())) > _DISCARD_WARNING * table.n:
-                    warnings.warn(
+                    warn(
                         f"min_area ({step.min_area.kind} {step.min_area.value:g}) discards "
                         f"{table.n - int(keep.sum())} of {table.n} patches "
-                        f"({100.0 * (1 - keep.mean()):.0f} %): the cut ({cut:.6g} {unit}) may not "
-                        "suit the size of this domain; check `MinArea` (a percentile or a "
-                        "smaller fraction scales better to large domains)",
+                        f"({100.0 * (1 - keep.mean()):.0f} %): the cut ({cut:.6g} {cut_unit}) may "
+                        "not suit the size of this domain; check `MinArea` (a cell count, a "
+                        "percentile or a smaller fraction scale better to large domains)",
                         XHWDataQualityWarning, stacklevel=2)
                 labels = _apply_cut(labels, table, keep)
             field = (labels > 0).reshape(field.shape)
@@ -560,7 +636,8 @@ def build_objects(mask: XMask, *, recipe: SpatialRecipe | None = None,
                                        thickness)
         labels = flat(_morph.label_field(field, last_segment.footprint, offsets, periodic)[0])
     return _assemble(mask, recipe, analysis_mode, provenance, source, field, labels,
-                     flat_weights, unit, geometry, times, order)
+                     flat_weights, unit, geometry, times, order,
+                     bounds=area_bounds(mask, used))
 
 
 def set_coordinate_vars(ds, g, geometry, table, weights, clat, clon, cells) -> None:
@@ -630,7 +707,7 @@ def _geometry(md, g, cells_lat, cells_lon) -> dict:
 
 
 def _assemble(mask, recipe, mode, provenance, source, field, labels, weights, unit, geometry,
-              times, order) -> ObjectField:
+              times, order, bounds: dict[str, str] | None = None) -> ObjectField:
     """`labels` and `weights` are the flat view (time, z*y, x), see `flat`."""
     g, md = mask.grid, mask.dataset
     T, (ny, nx) = times.size, weights.shape
@@ -681,6 +758,7 @@ def _assemble(mask, recipe, mode, provenance, source, field, labels, weights, un
             ds["track_id"] = (order, track_id.reshape(shape))
         ds["label"] = (order, labels.reshape(shape))
         area_attrs = {"units": unit, "long_name": "summed cell measure of the patch"}
+        area_attrs.update(bounds or {})     # inputs a monitoring calibration checks
         ds["object_time"] = (OBJECT_DIM, times[table.day])
         ds["object_label"] = (OBJECT_DIM, table.label.astype(np.int32))
         ds["object_track"] = (OBJECT_DIM, obj_track)

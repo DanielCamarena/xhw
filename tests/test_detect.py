@@ -90,6 +90,65 @@ def test_oliver_policy_joins_across_a_missing_day():
     detected.check_invariants()                     # relaxed invariant
 
 
+@pytest.mark.parametrize("rule", ["qualify_then_join", "join_then_qualify"])
+def test_short_run_inside_a_joined_gap_stays_an_exceedance(rule):
+    # with max_gap_days=3 the gap 10, 13, 10 holds an exceedance day; the
+    # whole gap joins the event but only its two days without exceedance are a joined gap
+    temp = [13] * 5 + [10, 13, 10] + [13] * 5
+    exc = np.array([t == 13 for t in temp])
+    definition = hobday(max_gap_days=3, join_rule=rule)
+    mask = point_mask(temp, exc, np.zeros(13, bool), np.zeros(13, bool), definition=definition)
+    base = constant_baseline(mask, threshold=12.0, reference=10.0, definition=definition)
+    detected = run_detect(mask, base, definition=definition)
+    ds = detected.dataset
+    assert ds["exceedance"].values.tolist() == exc.tolist()
+    assert ds["event_membership"].values.tolist() == [True] * 13
+    assert ds["joined_gap"].values.tolist() == [False] * 5 + [True, False, True] + [False] * 5
+    detected.check_invariants()
+    cat = xhw.build_catalog(detected, analysis_mode="retrospective").dataset
+    assert cat["duration_days"].values.tolist() == [13]
+    assert cat["n_exceedance_days"].values.tolist() == [11]
+    assert cat["n_joined_gap_days"].values.tolist() == [2]
+    member, gap = xhw._detect.persist_array(exc[:, None], np.ones((13, 1), bool), min_days=5,
+                                            max_gap=3, rule=rule)
+    assert gap[:, 0].tolist() == ds["joined_gap"].values.tolist()
+    assert member[:, 0].all()
+
+
+# --- a baseline serves only the locations it was fitted on -------------------------------
+
+def point_series(values, start, lon=-77.5):
+    time = np.datetime64(start, "D") + np.arange(len(values))
+    return xr.Dataset({"sst": ("time", np.asarray(values, float), {"units": "degC"}),
+                       "domain_mask": ((), True)},
+                      coords={"time": time.astype("datetime64[ns]"), "lat": -12.0, "lon": lon})
+
+
+def test_point_baseline_is_rejected_at_another_longitude():
+    history = point_series(np.full(10957, 20.0), "1970-01-01")
+    fitted = xhw.fit_baseline(history, variable="sst", grid=grid(), baseline=baseline(),
+                              definition=hobday())
+    window = point_series([20, 23, 23, 23, 23, 23, 20], "2000-06-01")
+    same = xhw.detect(window, variable="sst", grid=grid(), definition=hobday(),
+                      baseline_result=fitted)
+    assert int(same.dataset["event_membership"].sum()) == 5
+    with pytest.raises(xhw.ValidationError, match="coordinate 'lon'"):
+        xhw.detect(window.assign_coords(lon=-80.0), variable="sst", grid=grid(),
+                   definition=hobday(), baseline_result=fitted)
+
+
+def test_grid_baseline_is_rejected_when_the_grid_is_shifted():
+    mask = ALL["F5"]().mask
+    base = constant_baseline(mask, threshold=12.0, reference=10.0)
+    ds = mask.dataset
+    shifted = ds.assign_coords(lat=("y", ds["lat"].values + 0.25))
+    with pytest.raises(xhw.ValidationError, match="coordinate 'lat'"):
+        run_detect(mask, base, ds=shifted)
+    # the same values stored as float32 are the same locations
+    stored = ds.assign_coords(lon=("x", ds["lon"].values.astype(np.float32)))
+    assert_same_mask(run_detect(mask, base, ds=stored), mask)
+
+
 def test_rule_order_matters_for_short_runs():
     temp = [10, 13, 13, 13, 10, 13, 13, 13, 10]
     exc = np.array([t == 13 for t in temp])
@@ -219,6 +278,38 @@ def test_detect_does_not_compute():
     with dask.config.set(scheduler=forbid):
         xhw.detect(lazy_ds, variable="sst", grid=g, definition=base.definition,
                    baseline_result=base)
+
+
+# --- CF bounds of the coordinates -------------------------------------------------------------
+
+def with_cf_bounds(ds):
+    """F6 input with the CF bounds of its depth and latitude, a time bounds variable and a
+    coordinate whose 'bounds' attribute names a variable the input does not have."""
+    ds = ds.copy()
+    ds["z_bnds"] = (("z", "nv"), np.array([[0.0, 10.0], [10.0, 30.0]]), {"units": "m"})
+    ds["z"] = ds["z"].assign_attrs(bounds="z_bnds")
+    ds = ds.assign_coords(lat_bnds=(("y", "nv"), np.array([[-12.5, -11.5], [-11.5, -10.5]])))
+    ds["lat"] = ds["lat"].assign_attrs(bounds="lat_bnds")
+    ds["lon"] = ds["lon"].assign_attrs(bounds="lon_bnds")          # dangling in the input
+    ds["time_bnds"] = (("time", "nv"), np.zeros((ds.sizes["time"], 2)))
+    ds["time"] = ds["time"].assign_attrs(bounds="time_bnds")
+    return ds
+
+
+def test_detect_keeps_the_cf_bounds_of_the_spatial_coordinates():
+    fixture = ALL["F6"]()
+    ds = with_cf_bounds(fixture.mask.dataset)
+    base = constant_baseline(fixture.mask, threshold=12.0, reference=10.0)
+    out = run_detect(fixture.mask, base, ds=ds)
+    assert_same_mask(out, fixture.mask)
+    got = out.dataset
+    np.testing.assert_array_equal(got["z_bnds"].values, ds["z_bnds"].values)
+    assert got["z_bnds"].attrs == {"units": "m"}
+    assert "lat_bnds" in got.coords                                   # kept where it was
+    np.testing.assert_array_equal(got["lat_bnds"].values, ds["lat_bnds"].values)
+    assert "lon_bnds" not in got.variables                            # nothing invented
+    assert "time_bnds" not in got.variables                           # time axis may differ
+    out.check_invariants()
 
 
 # --- consistency checks -----------------------------------------------------------------------

@@ -1,0 +1,22 @@
+{
+ "BaselineSpec": {
+  "json": "{\"fields\":{\"available_until\":null,\"computed_on\":\"temperature\",\"doy_window_days\":11,\"fit_mode\":\"retrospective\",\"in_base_correction\":\"none\",\"leap_day_policy\":\"hobday_366_interp\",\"method\":\"fixed_climatology\",\"min_samples\":30,\"params\":[],\"percentile_estimator\":\"hyndman_fan_7\",\"reference_period\":[\"1970-01-01\",\"1999-12-31\"],\"smoothing_window_days\":31,\"source\":{\"accessed\":\"2026-09-23\",\"checksum\":null,\"dataset_id\":\"synthetic:xhw-fixtures\",\"product_status\":\"final\",\"query\":null,\"variable\":\"temperature\",\"version\":null}},\"schema_version\":\"0.1\",\"type\":\"BaselineSpec\"}",
+  "spec_id": "sha256:776171bd258234e9c034fbcfbd1df10f04fefc78e0d4490b8d09510b27aeaed3"
+ },
+ "DefinitionSpec": {
+  "json": "{\"fields\":{\"absolute_threshold\":null,\"category_scheme\":\"hobday2018\",\"combination\":\"single\",\"comparator\":\">\",\"components\":null,\"daily_statistic\":\"native\",\"day_definition\":\"native\",\"join_rule\":\"qualify_then_join\",\"max_gap_days\":0,\"min_duration_days\":1,\"missing_policy\":\"break\",\"percentile\":90.0,\"phenomenon\":\"mhw\",\"profile\":\"hobday2016\",\"season_months\":null,\"tail\":\"upper\",\"threshold_kind\":\"percentile\",\"variable\":\"sea_surface_temperature\"},\"schema_version\":\"0.1\",\"type\":\"DefinitionSpec\"}",
+  "spec_id": "sha256:a54858b6b9b77b231bc2d2b0b5cb0b8700de1d79e040d085f5fc654427c6c8df"
+ },
+ "GridSpec": {
+  "json": "{\"fields\":{\"calendar\":\"standard\",\"cell_measure\":{\"kind\":\"unit\",\"units\":null,\"var\":null},\"coords\":{\"along\":null,\"depth\":null,\"lat\":\"lat\",\"lon\":\"lon\"},\"domain\":\"ocean\",\"domain_fraction\":null,\"domain_mask\":\"domain_mask\",\"frequency\":\"1D\",\"native\":{\"is_native\":true,\"product\":\"synthetic fixture grid\",\"regridded_from\":null,\"resolution\":\"n/a\"},\"periodic_x\":false,\"spatial_dims\":[\"y\",\"x\"],\"support\":\"surface\",\"time_axes\":\"single\",\"time_dim\":\"time\",\"topology\":\"structured\",\"vertical\":null},\"schema_version\":\"0.1\",\"type\":\"GridSpec\"}",
+  "spec_id": "sha256:0ba69b7ecd555e10e16edfbe55322b0fe795b72cd14cde52a9387fd6c06484ba"
+ },
+ "LinkPolicy": {
+  "json": "{\"fields\":{\"dominance_measure\":\"overlap_smaller\",\"max_gap_days\":0,\"measure\":\"overlap_smaller\",\"threshold\":0.0,\"tie_rule\":\"lowest_id\"},\"schema_version\":\"0.1\",\"type\":\"LinkPolicy\"}",
+  "spec_id": "sha256:72daba35df4daed5972832de2e191586eae5d515901e196019667a37923f5cf0"
+ },
+ "SpatialRecipe": {
+  "json": "{\"fields\":{\"input_layer\":\"exceedance\",\"steps\":[{\"branch_rule\":null,\"dominance_measure\":null,\"footprint\":{\"connectivity\":1,\"kind\":\"connectivity\",\"offsets\":null,\"radius_km\":null,\"vertical_gap_m\":null},\"join_rule\":null,\"link_measure\":null,\"max_gap_days\":null,\"min_area\":{\"floor_km2\":null,\"kind\":\"none\",\"value\":null},\"min_duration_days\":null,\"min_overlap\":null,\"op\":\"segment\",\"tie_rule\":null},{\"branch_rule\":null,\"dominance_measure\":null,\"footprint\":null,\"join_rule\":null,\"link_measure\":null,\"max_gap_days\":0,\"min_area\":null,\"min_duration_days\":1,\"min_overlap\":0.0,\"op\":\"track\",\"tie_rule\":null}]},\"schema_version\":\"0.1\",\"type\":\"SpatialRecipe\"}",
+  "spec_id": "sha256:35e20a0d32d0eac63b306c41ad174d940deb3d18e23e419d8a4c319b8bb78e45"
+ }
+}

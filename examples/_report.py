@@ -28,8 +28,6 @@ from plotting import (  # noqa: F401
 )
 from provenance import code_fingerprint
 
-import xhw
-
 
 def arguments(description: str):
     parser = argparse.ArgumentParser(description=description)
@@ -72,32 +70,27 @@ def spatial_summary(objects, graph) -> dict:
 
 
 def lineage_catalog_status(graph, mask) -> dict:
-    """Inspect catalog qualification; never suppress other validation errors.
+    """Export the tracked catalog and check it; never suppress validation errors.
 
-    Tracking's duration filter suppresses track IDs, not the daily patch labels.
-    A graph over those labels can contain short components. Its EventCatalog export
-    declares all rows qualified, and therefore rejects such components.
+    Tracking's duration filter suppresses track IDs, not the daily patch labels, so a graph
+    over those labels can contain short components. The graph keeps them, marked by
+    ``event_qualified``; the exported EventCatalog holds only the qualified events.
     """
-    short = int((graph.dataset.event_duration_days < mask.definition.min_duration_days).sum())
-    if short:
-        try:
-            graph.to_event_catalog(mask)
-        except xhw.InvariantError as exc:
-            if str(exc) != "qualified events shorter than min_duration_days":
-                raise
-            print(
-                f"Catalog export constraint: {short} graph components are shorter than "
-                f"{mask.definition.min_duration_days} days. Use graph.dataset for these components."
-            )
-            return {
-                "status": "not exportable as qualified EventCatalog",
-                "short_components": short,
-                "reason": str(exc),
-            }
-        raise AssertionError("Expected the documented catalog qualification constraint")
+    qualified = graph.dataset["event_qualified"]
+    excluded = int((~qualified).sum())
     catalog = graph.to_event_catalog(mask)
     graph.check_catalog(catalog)
-    return {"status": "exported and checked", "short_components": 0}
+    if excluded:
+        print(
+            f"Tracked catalog: {excluded} graph components are shorter than the "
+            f"{qualified.attrs['min_duration_days']}-day track minimum and are kept only in "
+            "the graph."
+        )
+    return {
+        "status": "exported and checked",
+        "catalogued_events": int(catalog.dataset.sizes["event"]),
+        "short_components": excluded,
+    }
 
 
 def write_report(

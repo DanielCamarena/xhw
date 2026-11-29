@@ -6,7 +6,7 @@
 The public API is exactly xhw.__all__; internal modules are private.
 """
 
-from importlib.metadata import version
+from importlib.metadata import version as _version
 
 from ._aggregate import aggregate_daily
 from ._baseline import BaselineResult, fit_baseline
@@ -46,7 +46,7 @@ from ._specs import (
     VerticalSpec,
 )
 
-__version__ = version("xhw")
+__version__ = _version("xhw")
 
 __all__ = [
     "BaselineResult",

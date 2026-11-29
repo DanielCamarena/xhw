@@ -4,11 +4,13 @@
 """NetCDF4 round-trip in tmp_path and serialized-metadata integrity."""
 
 import json
+import warnings
 
 import numpy as np
 import pytest
 import xarray as xr
-from _fixtures import ALL, f1_point_mhw, f4_line, f7_coastal_pair
+from _fixtures import ALL, constant_baseline, f1_point_mhw, f4_line, f7_coastal_pair
+from _object_fixtures import make_mask, recipe, seg
 
 import xhw
 
@@ -95,3 +97,39 @@ def test_schema_version_policy_on_datasets():
         xhw.EventCatalog.from_dataset(ds)                       # not a catalog
     with pytest.raises(xhw.SchemaError):
         xhw.XMask.from_dataset(ds.drop_attrs())
+
+
+
+def products():
+    """One container of each kind, built by xHW (current schema versions)."""
+    f1 = f1_point_mhw()
+    surface = make_mask(np.ones((2, 3, 3), bool))
+    return {
+        "XMask": (xhw.XMask, f1.mask),
+        "EventCatalog": (xhw.EventCatalog, f1.catalog),
+        "BaselineResult": (xhw.BaselineResult,
+                           constant_baseline(f1.mask, threshold=12.0, reference=10.0)),
+        "ObjectField": (xhw.ObjectField,
+                        xhw.build_objects(surface, recipe=recipe(seg()))),
+    }
+
+
+@pytest.mark.parametrize("name", ["XMask", "EventCatalog", "BaselineResult", "ObjectField"])
+def test_rewriting_a_read_container_keeps_the_schema_version_of_its_file(name):
+    """A container read from a file of an earlier (or newer) MINOR and written again keeps the
+    version of that file instead of being relabelled as the current one; a built one carries
+    the current version."""
+    from xhw._schema import SCHEMA_VERSIONS
+
+    cls, product = products()[name]
+    current = SCHEMA_VERSIONS[name]
+    assert product.schema_version == current
+    assert product.to_dataset().attrs["xhw_schema_version"] == current
+    major = current.split(".")[0]
+    for version in (f"{major}.0", f"{major}.99"):
+        ds = product.to_dataset().assign_attrs(xhw_schema_version=version)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", xhw.XHWSchemaWarning)  # the newer MINOR warns
+            again = cls.from_dataset(ds)
+        assert again.schema_version == version
+        assert again.to_dataset().attrs["xhw_schema_version"] == version

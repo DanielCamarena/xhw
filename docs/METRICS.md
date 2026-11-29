@@ -76,12 +76,12 @@ variable's units and `cell_methods` before exporting a scientific table.
 
 ![Area, intensity and occupied-day map of a synthetic spacetime event](assets/synthetic_peru/metrics.png)
 
-*Executed synthetic Peru: largest area-time component, event 32, fixed 1991–2020
-reference, P90, temporal minimum 5/gap 2, face patches ≥5% of ocean area, any
+*Executed synthetic Peru: largest area-time component, event 80, fixed 1991–2020
+reference, P90, temporal minimum 5/gap 2, face patches of at least 4 cells, any
 positive shared-cell linking, track minimum 5/object gap 0, retrospective graph.
 Left: occupied area in km². Middle: area-weighted signed mean and maximum
 intensity in K. Right: occupied days per cell, not an annual climatological
-frequency. The event spans 392 calendar days. The field is a seeded reconstruction: it
+frequency. The event spans 395 calendar days. The field is a seeded reconstruction: it
 illustrates the metrics and is not a climate event.*
 
 ## Plot with xarray and Matplotlib

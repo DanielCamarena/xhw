@@ -9,15 +9,18 @@ import dataclasses
 import hashlib
 import json
 import re
-import warnings
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from fractions import Fraction
 from typing import Any, ClassVar
 
 import numpy as np
 
-from ._errors import SchemaError, UnitsError, ValidationError, XHWSchemaWarning
+from ._errors import SchemaError, UnitsError, ValidationError, XHWSchemaWarning, warn
 
-#: Schema version of every serialized entity, "MAJOR.MINOR".
+#: Schema version of every serialized entity, "MAJOR.MINOR". A minor rises once per published
+#: release, only when a file of the new release may hold a variable, attribute, field or field
+#: value that the previous published release does not know; a Spec that nests another one
+#: rises with it, since nested Specs are serialized without a version of their own.
 SCHEMA_VERSIONS: dict[str, str] = {
     "SourceRef": "0.1",
     "ProcessingStep": "0.1",
@@ -30,17 +33,17 @@ SCHEMA_VERSIONS: dict[str, str] = {
     "DailyComponent": "0.1",
     "DefinitionSpec": "0.1",
     "BaselineSpec": "0.1",
-    "CouplingSpec": "0.1",
-    "BaselineResult": "0.1",
-    "XMask": "0.1",
-    "EventCatalog": "0.1",
+    "CouplingSpec": "0.2",
+    "BaselineResult": "0.2",
+    "XMask": "0.2",
+    "EventCatalog": "0.2",
     "Footprint": "0.1",
-    "MinArea": "0.1",
-    "RecipeStep": "0.1",
-    "SpatialRecipe": "0.1",
-    "ObjectField": "0.1",
+    "MinArea": "0.2",
+    "RecipeStep": "0.2",
+    "SpatialRecipe": "0.2",
+    "ObjectField": "0.2",
     "LinkPolicy": "0.1",
-    "LineageGraph": "0.1",
+    "LineageGraph": "0.2",
 }
 
 #: Global `Conventions` attribute written on serialized datasets.
@@ -64,7 +67,7 @@ def check_schema_version(entity: str, found: str) -> bool:
             "use a dataset with the supported schema major version"
         )
     if minor > known_minor:
-        warnings.warn(
+        warn(
             f"{entity} schema {found} is newer than supported {SCHEMA_VERSIONS[entity]}; "
             "unknown fields are ignored",
             XHWSchemaWarning,
@@ -88,6 +91,8 @@ def _to_jsonable(value: Any) -> Any:
         return value._fields_dict()
     if isinstance(value, tuple):
         return [_to_jsonable(v) for v in value]
+    if isinstance(value, np.generic):    # a NumPy scalar the validators accept (np.int64, ...)
+        return value.item()              # same JSON, and spec_id, as the Python number
     return value
 
 
@@ -311,3 +316,45 @@ def check_serializable_attrs(owner: str, attrs: dict) -> None:
             raise ValidationError(
                 f"attribute {key!r} of {owner} has non-serializable value {value!r}"
             )
+
+
+_SECONDS = {"W": 604800, "D": 86400, "h": 3600, "m": 60, "s": 1}
+#: an ISO instant with a fraction of a second, 'T' or space between date and time, and an
+#: optional zone (Z, +HH:MM, +HHMM)
+_ISO_FRACTION = re.compile(r"^([+-]?\d{4,}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)\.(\d+)"
+                           r"(Z|[+-]\d\d:?\d\d)?$")
+
+
+def instant_key(value) -> Fraction:
+    """Exact seconds since the epoch of a datetime64 (or an ISO string) of any fixed unit, with
+    no cast to nanoseconds (that cast overflows after 2262 and reorders instants). A string's
+    fraction of a second is read apart: NumPy parses nine digits as nanoseconds and wraps
+    silently outside 1677-2262."""
+    if isinstance(value, str):
+        m = _ISO_FRACTION.match(value.strip())
+        if m:
+            date, clock, fraction, zone = m.groups()
+            seconds = Fraction(int(np.datetime64(f"{date}T{clock}", "s").astype(np.int64)))
+            seconds += Fraction(int(fraction), 10 ** len(fraction))
+            if zone and zone != "Z":                      # +HH:MM, +HHMM: back to UTC
+                sign = 1 if zone[0] == "+" else -1
+                hours, minutes = int(zone[1:3]), int(zone[-2:])
+                seconds -= sign * (hours * 3600 + minutes * 60)
+            return seconds
+    t = np.datetime64(value) if isinstance(value, str) else np.asarray(value)[()]
+    if np.datetime_data(t.dtype)[0] in ("Y", "M"):     # a year or a month: its first day
+        t = t.astype("datetime64[D]")
+    unit, count = np.datetime_data(t.dtype)
+    if unit in _SECONDS:
+        per = Fraction(_SECONDS[unit])
+    else:
+        exponent = {"ms": 3, "us": 6, "ns": 9, "ps": 12, "fs": 15, "as": 18}.get(unit)
+        require(exponent is not None, f"time unit {unit!r} has no fixed length")
+        per = Fraction(1, 10 ** exponent)
+    return Fraction(int(t.astype(np.int64))) * count * per
+
+
+def day_after_iso(name: str, value: Any) -> str:
+    """ISO string of the instant one day after `value` (UTC), with no cast to nanoseconds: the
+    exclusive bound of a period that ends on that day."""
+    return (parse_iso_utc(name, value) + timedelta(days=1)).isoformat()

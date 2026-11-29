@@ -31,8 +31,8 @@ _LAYERS = ("exceedance", "event_membership")
 _OPS = ("persist", "open", "close", "segment", "track")
 _JOIN_RULES = ("qualify_then_join", "join_then_qualify")
 _AREA_KINDS = ("none", "percentile", "domain_fraction", "absolute_km", "absolute_km2",
-               "absolute_km3")
-# Scientific contract and invariant.
+               "absolute_km3", "cells")
+#: overlap measures of a link; the first one is the default
 LINK_MEASURES = ("overlap_smaller", "iou", "source_fraction", "target_fraction")
 DOMINANCE_MEASURES = LINK_MEASURES + ("shared",)
 TIE_RULES = ("lowest_id", "largest_area")
@@ -131,20 +131,21 @@ class Footprint(SpecBase):
 class MinArea(SpecBase):
     """Minimum area (length of a line, volume of a volume grid) of a daily patch.
 
-    ``percentile``: discard the ``value`` % smallest patches of the distribution of daily
-    patch areas (retrospective: all patches of the analysed period; monitoring: only the
-    patches of the baseline reference period, so it never uses later days).
-    ``domain_fraction``: discard patches smaller than ``value`` % of the area (volume) of the
-    grid's domain, that is, of the cells of its ``domain_mask`` (the ocean for an MHW or MCS
-    grid, the land for an AHW grid). ``absolute_km``: discard patches shorter than ``value``
-    km (lines). ``absolute_km2``: discard patches smaller than ``value`` km2 (surfaces).
-    ``absolute_km3``: discard patches smaller than ``value`` km3 (volumes). ``none``: keep
-    all. ``floor_km2`` (percentile only) is an absolute lower bound: the cut is ``max(floor,
-    percentile)``.
+    ``percentile``: discard the ``value`` % smallest patches of the distribution of daily patch
+    areas (retrospective: all patches of the analysed period; monitoring: only the patches of
+    the baseline reference period, so it never uses later days). ``domain_fraction``: discard
+    patches smaller than ``value`` % of the area (volume) of the grid's domain, that is, of the
+    cells of its ``domain_mask`` (the ocean for an MHW or MCS grid, the land for an AHW grid).
+    ``absolute_km``: discard patches shorter than ``value`` km (lines). ``absolute_km2``:
+    discard patches smaller than ``value`` km2 (surfaces). ``absolute_km3``: discard patches
+    smaller than ``value`` km3 (volumes). ``cells``: discard patches with fewer than ``value``
+    grid cells (an integer >= 1; independent of the size of the domain, it depends only on the
+    resolution). ``none``: keep all. ``floor_km2`` (percentile only) is an absolute lower
+    bound: the cut is ``max(floor, percentile)``.
     """
 
     kind: Literal["none", "percentile", "domain_fraction", "absolute_km", "absolute_km2",
-                  "absolute_km3"]
+                  "absolute_km3", "cells"]
     value: float | None = None
     floor_km2: float | None = None
 
@@ -160,14 +161,18 @@ class MinArea(SpecBase):
             require(0.0 < self.value <= 100.0, "domain_fraction value must be in (0, 100] (%)")
         elif self.kind in ("absolute_km", "absolute_km2", "absolute_km3"):
             require(self.value > 0.0, f"{self.kind} value must be > 0")
+        elif self.kind == "cells":
+            require(self.value >= 1 and float(self.value).is_integer(),
+                    "cells value must be an integer >= 1")
         if self.floor_km2 is not None:
             require(self.kind == "percentile", "floor_km2 is only used with kind='percentile'")
             require(is_number(self.floor_km2) and self.floor_km2 > 0, "floor_km2 must be > 0")
 
     @classmethod
     def default(cls) -> MinArea:
-        """5 % of the domain area."""
-        return cls(kind="domain_fraction", value=5.0)
+        """At least 4 grid cells, the least restrictive cut that does not depend on the size of
+        the domain (it replaces 5 % of the domain, the default of xHW 0.0.1)."""
+        return cls(kind="cells", value=4.0)
 
     @classmethod
     def none(cls) -> MinArea:

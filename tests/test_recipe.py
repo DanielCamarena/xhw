@@ -15,14 +15,14 @@ def seg(**overrides):
     return xhw.RecipeStep(**params)
 
 
-def test_default_recipe_is_exceedance_segment_persist_with_five_percent_of_the_domain():
+def test_default_recipe_is_exceedance_segment_persist_with_at_least_four_cells():
     recipe = xhw.SpatialRecipe.default()
     assert recipe.input_layer == "exceedance"
     step, persist = recipe.steps
     assert persist == xhw.RecipeStep.persist()       # inherits the definition's persistence
     assert step.op == "segment"
     assert step.footprint == xhw.Footprint(kind="connectivity", connectivity=1)
-    assert step.min_area == xhw.MinArea(kind="domain_fraction", value=5.0)
+    assert step.min_area == xhw.MinArea(kind="cells", value=4.0)    
     assert not recipe.has_track and recipe.has_segment
 
 
@@ -56,6 +56,10 @@ def test_recipe_round_trips_and_its_id_depends_on_the_order_of_the_steps():
     lambda: xhw.MinArea(kind="absolute_km2", value=-1.0),
     lambda: xhw.MinArea(kind="none", value=1.0),
     lambda: xhw.MinArea(kind="domain_fraction", value=5.0, floor_km2=10.0),
+    lambda: xhw.MinArea(kind="cells", value=0.0),
+    lambda: xhw.MinArea(kind="cells", value=2.5),                 # a count is an integer
+    lambda: xhw.MinArea(kind="cells"),
+    lambda: xhw.MinArea(kind="cells", value=4.0, floor_km2=10.0),
     lambda: xhw.RecipeStep(op="open"),
     lambda: xhw.RecipeStep(op="track", min_overlap=0.0, max_gap_days=0),
     lambda: xhw.RecipeStep(op="track", min_overlap=1.5, max_gap_days=0, min_duration_days=1),

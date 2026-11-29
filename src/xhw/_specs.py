@@ -28,6 +28,8 @@ from ._schema import (
     check_nonempty_str,
     check_optional_str,
     check_pairs,
+    day_after_iso,
+    instant_key,
     is_int,
     is_number,
     measure_units,
@@ -370,6 +372,13 @@ class GridSpec(SpecBase):
                 "time is not a regular daily axis (missing or irregular days); reindex explicitly "
                 "and mark added days as missing"
             )
+        # the windows of catalogs and graphs are written to the second: a time of day with a
+        # fraction of a second would not match them
+        if values.size and values[0] != values[0].astype("datetime64[s]"):
+            raise ValidationError(
+                f"time {values[0]} has a fraction of a second; a daily axis needs whole seconds"
+                ": round it first, e.g. ds.assign_coords(time=ds.time.dt.floor('s'))"
+            )
 
     def _check_static(self, ds: xr.Dataset, name: str, what: str) -> None:
         require(self.time_dim not in ds[name].dims, f"{what} {name!r} must be static (no time)")
@@ -536,12 +545,10 @@ class DefinitionSpec(SpecBase):
                 "max_gap_days must be an int >= 0")
         check_choice("join_rule", self.join_rule, ("qualify_then_join", "join_then_qualify"))
         check_choice("missing_policy", self.missing_policy, ("break", "as_non_exceedance"))
-        if self.season_months is not None:
-            months = self.season_months
-            require(isinstance(months, tuple) and months and all(is_int(m) and 1 <= m <= 12
-                                                                  for m in months),
-                    "season_months must be a non-empty tuple of months 1..12")
-            require(list(months) == sorted(set(months)), "season_months must be sorted, unique")
+        # a season is a selection of detected events, not a detection parameter
+        require(self.season_months is None,
+                "season_months must be None: detection always uses the whole year; select "
+                "the events of some months with EventCatalog.select_months")
         if self.category_scheme is not None:
             check_choice("category_scheme", self.category_scheme, ("hobday2018", "schlegel2021"))
             expected = "upper" if self.category_scheme == "hobday2018" else "lower"
@@ -762,10 +769,21 @@ class BaselineSpec(SpecBase):
         return tuple(range(start.year, end.year + 1))
 
     def available_before(self, instant: np.datetime64) -> bool:
-        """True if the baseline uses no information at or after `instant`."""
+        """True if the baseline uses no information at or after `instant`.
+
+        A retrospective dynamic baseline (every method but ``fixed_climatology``) fits trend and
+        seasonality on the whole series it is given, so it may use data after `instant` whatever
+        its reference period: it is never available before a date. Monitoring needs
+        ``fit_mode="causal"`` for those methods; a retrospective fixed climatology uses only its
+        reference period.
+        """
+        if self.fit_mode == "retrospective" and self.method != "fixed_climatology":
+            return False
         limit = self.available_until if self.fit_mode == "causal" else self.reference_period[1]
-        cutoff = np.datetime64(parse_iso_utc("limit", limit))
-        return bool(cutoff < instant)
+        # the same exclusive bound as the reference window of the fit (`_reference_mask`: the
+        # limit plus one day): with a date the whole last day is inside
+        # compared exactly in their own units: a cast to nanoseconds overflows after 2262
+        return instant_key(day_after_iso("limit", limit)) <= instant_key(instant)
 
 
 # --- coupling ----------------------------------------------------
@@ -776,13 +794,26 @@ _COUPLING_PARAMS: dict[str, dict[str, Any]] = {
     "coupling_grid": {"grid": str, "remap": str, "binarization_threshold": float},
     "column_projection": {"depth_min_m": float, "depth_max_m": float},
 }
+#: optional keys of a rule: accepted, never required by the Spec (the builder asks
+#: for the ones it needs, without defaults); absent, they leave the spec_id unchanged
+_COUPLING_OPTIONAL: dict[str, dict[str, Any]] = {
+    "column_projection": {"column_threshold": float, "min_vertical_coverage": float,
+                          "grid": str, "remap": str, "binarization_threshold": float},
+}
+_GRID_KEYS = ("grid", "remap", "binarization_threshold")
 
 
 @_spec
 class CouplingSpec(SpecBase):
     """Declarative AHW-MHW/MCS association rule; validates metadata without computing an
     association.
+
+    ``max_separation_days`` (``event_first`` only) is the maximum number of days strictly
+    between the end of the first event and the start of the second for a precedence to be
+    admitted. ``None`` is accepted. With ``mask_first`` it must be ``None``.
     """
+
+    _minor_added: ClassVar[dict[str, Any]] = {"max_separation_days": None}
 
     strategy: Literal["event_first", "mask_first"]
     phenomena: tuple[str, str]
@@ -792,6 +823,7 @@ class CouplingSpec(SpecBase):
     membership_basis: Literal["exceedance", "event_membership"]
     min_phase_days: int
     matching: Literal["many_to_many"]
+    max_separation_days: int | None = None
 
     def __post_init__(self) -> None:
         check_choice("strategy", self.strategy, ("event_first", "mask_first"))
@@ -803,11 +835,18 @@ class CouplingSpec(SpecBase):
         check_pairs("spatial_params", self.spatial_params, _param_value)
         params = dict(self.spatial_params)
         required = _COUPLING_PARAMS[self.spatial_rule]
-        require(set(params) == set(required),
-                f"{self.spatial_rule} requires exactly the parameters {sorted(required)}")
+        optional = _COUPLING_OPTIONAL.get(self.spatial_rule, {})
+        if optional:
+            require(set(required) <= set(params) <= set(required) | set(optional),
+                    f"{self.spatial_rule} requires the parameters {sorted(required)} and accepts "
+                    f"{sorted(optional)}")
+        else:
+            require(set(params) == set(required),
+                    f"{self.spatial_rule} requires exactly the parameters {sorted(required)}")
+        kinds = {**required, **optional}
         coerced = []
         for key, value in self.spatial_params:
-            if required[key] is float:
+            if kinds[key] is float:
                 require(is_number(value), f"{key} must be a number")
                 value = float(value)
             else:
@@ -817,13 +856,21 @@ class CouplingSpec(SpecBase):
         params = dict(coerced)
         if self.spatial_rule == "coastal_pairs":
             require(params["max_distance_km"] > 0, "max_distance_km must be > 0")
-        if self.spatial_rule == "coupling_grid":
+        grid_keys = [k for k in _GRID_KEYS if k in params]
+        if self.spatial_rule == "column_projection":
+            require(len(grid_keys) in (0, len(_GRID_KEYS)),
+                    f"column_projection takes the horizontal grid keys {list(_GRID_KEYS)} all "
+                    "together or none")
+        if grid_keys:
             check_choice("remap", params["remap"], ("fractional_coverage",))
             require(0.0 < params["binarization_threshold"] <= 1.0,
                     "binarization_threshold must be in (0, 1]")
         if self.spatial_rule == "column_projection":
             require(0.0 <= params["depth_min_m"] < params["depth_max_m"],
                     "column_projection needs 0 <= depth_min_m < depth_max_m")
+            for key in ("column_threshold", "min_vertical_coverage"):
+                if key in params:
+                    require(0.0 < params[key] <= 1.0, f"{key} must be in (0, 1]")
         lag = self.lag_window_days
         require(isinstance(lag, tuple) and len(lag) == 2 and all(is_int(v) for v in lag)
                 and lag[0] <= lag[1], "lag_window_days must be (min, max) ints with min <= max")
@@ -831,6 +878,13 @@ class CouplingSpec(SpecBase):
         require(is_int(self.min_phase_days) and self.min_phase_days >= 1,
                 "min_phase_days must be an explicit int >= 1")
         check_choice("matching", self.matching, ("many_to_many",))
+        if self.max_separation_days is not None:
+            require(self.strategy == "event_first",
+                    "max_separation_days applies only to strategy='event_first'; "
+                    "leave it as None with mask_first")
+            require(is_int(self.max_separation_days) and self.max_separation_days >= 0,
+                    "max_separation_days must be None or an int >= 0")
+            _set(self, "max_separation_days", int(self.max_separation_days))
 
     def check_catalogs(self, atmospheric, marine) -> None:
         """Check that two EventCatalogs match the declared phenomena (no association computed)."""

@@ -44,12 +44,13 @@ _STEP_ATTR = "xhw_step"
 
 
 def _interp_core(values: np.ndarray, *, max_days: int) -> np.ndarray:
-    """Linear interpolation of interior NaN blocks of length <= max_days; never at the edges."""
+    """Linear interpolation of interior blocks of non-finite values (NaN or +-inf, all missing
+    data) of length <= max_days; never at the edges."""
     out = np.array(values, dtype=float, copy=True)
     flat = out.reshape(-1, out.shape[-1])
     last = flat.shape[1] - 1
     for series in flat:
-        for s, e in runs(np.isnan(series)):
+        for s, e in runs(~np.isfinite(series)):
             n = e - s + 1
             if s == 0 or e == last or n > max_days:
                 continue
@@ -73,7 +74,11 @@ def _membership_core(exc: np.ndarray, eligible: np.ndarray, *, min_days: int, ma
             for (_, end), (start, _) in zip(kept, kept[1:]):
                 width = start - end - 1
                 if 0 < width <= max_gap and ok[i, end + 1:start].all():
-                    packed[i, end + 1:start] |= 3
+                    # the whole gap joins the event; only its days without exceedance are a
+                    # joined gap (a short run inside a gap > 2 days stays an exceedance)
+                    packed[i, end + 1:start] |= 1
+                    packed[i, end + 1:start] |= np.where(e[i, end + 1:start], 0, 2).astype(
+                        np.uint8)
         else:  # join_then_qualify
             merged: list[list[int]] = []
             for s, t in pieces:
@@ -106,7 +111,8 @@ def persist_array(field: np.ndarray, eligible: np.ndarray, *, min_days: int, max
 
 
 def _along_time(func, arrays: list[xr.DataArray], time_dim: str, depth: int, dtype):
-    """Apply a time-local kernel; dask inputs use map_overlap with `depth` days of halo."""
+    """Apply a time-local kernel; dask inputs use map_overlap with `depth` days of halo (a single
+    block when the series is no longer than the halo)."""
     template = arrays[0]
     dims = [d for d in template.dims if d != time_dim] + [time_dim]
     aligned = [a.transpose(*dims) for a in arrays]
@@ -115,9 +121,14 @@ def _along_time(func, arrays: list[xr.DataArray], time_dim: str, depth: int, dty
         import dask.array as dsa
 
         chunks = next(a.data.chunks for a in aligned if a.chunks is not None)
+        short = depth and template.sizes[time_dim] <= depth
+        if short:
+            # dask rejects a halo larger than the whole axis; with so few days the whole series
+            # fits one block, which is exact and needs no halo. Still lazy.
+            chunks = chunks[:-1] + ((template.sizes[time_dim],),)
         data = [a.data.rechunk(chunks) if a.chunks is not None
                 else dsa.from_array(np.asarray(a.data), chunks=chunks) for a in aligned]
-        if depth:
+        if depth and not short:
             result = dsa.map_overlap(func, *data, depth={len(dims) - 1: depth},
                                      boundary="none", dtype=dtype, trim=True)
         else:
@@ -134,7 +145,9 @@ def interpolate_gaps(ds: xr.Dataset, *, variable: str, grid: GridSpec, max_days:
                      max_filled_fraction: float) -> xr.Dataset:
     """Fill interior gaps of at most `max_days` days by linear interpolation.
 
-    Series edges are never extrapolated. Adds `filled` (bool), `filled_fraction` and
+    Series edges are never extrapolated. Non-finite values (NaN, +-inf) are all missing data
+    and are interpolated alike (a block mixing them is one gap); a non-finite edge value stays
+    as it is. Adds `filled` (bool), `filled_fraction` and
     `low_data_quality` (series whose filled fraction exceeds `max_filled_fraction`); `detect`
     invalidates those series (bit 16) and excludes nothing else. Baselines ignore filled days.
     """
@@ -152,11 +165,14 @@ def interpolate_gaps(ds: xr.Dataset, *, variable: str, grid: GridSpec, max_days:
     filled_values = _along_time(
         lambda v: _interp_core(v, max_days=max_days), [original], grid.time_dim,
         max_days + 1, float)
-    filled = original.isnull() & filled_values.notnull()
+    filled = ~np.isfinite(original) & np.isfinite(filled_values)
     fraction = filled.mean(grid.time_dim)
     domain = ds[grid.domain_mask]
+    # the last time stamp the interpolation could read: a monitoring product checks that it is
+    # not after its window
+    input_end = str(np.datetime_as_string(ds[grid.time_dim].values[-1]))  # its own unit
     step = {_STEP_ATTR: "interpolate_gaps", "method": "linear", "max_days": int(max_days),
-            "max_filled_fraction": float(max_filled_fraction)}
+            "max_filled_fraction": float(max_filled_fraction), "input_end": input_end}
     out = ds.copy()
     out[variable] = filled_values.assign_attrs(original.attrs)
     out["filled"] = filled.assign_attrs(step, long_name="interpolated day")
@@ -166,6 +182,49 @@ def interpolate_gaps(ds: xr.Dataset, *, variable: str, grid: GridSpec, max_days:
     return out
 
 
+#: largest difference accepted between the spatial coordinates of a baseline and of the data
+#: (in the coordinate's units: about 0.1 m in degrees), to absorb float32/float64 storage only
+COORD_ATOL = 1e-6
+
+
+def check_same_location(base: xr.Dataset, ds: xr.Dataset, grid: GridSpec) -> list[str]:
+    """A baseline only serves the locations it was fitted on: the spatial coordinates
+    shared by baseline and data (index coordinates of the spatial dims and the lat, lon, depth
+    and along roles, scalar for a point; as coordinates or as data variables) must hold the same
+    values. `fit_baseline` always records them; a baseline built without them is matched by
+    position only. Returns the location names the data has (compared or not): `detect` takes
+    them from the data, so the mask always publishes the data's locations.
+
+    Cost: reads the static geometry only (these coordinates, never along time), twice as
+    float64; for a curvilinear or 3-D depth coordinate that is one value per cell or voxel.
+    """
+    roles = (grid.coords.lat, grid.coords.lon, grid.coords.depth, grid.coords.along)
+    names = [n for n in dict.fromkeys((*grid.spatial_dims, *roles)) if n is not None]
+    compared = []
+    for name in names:
+        if name not in ds.variables or grid.time_dim in ds[name].dims:
+            continue
+        if name in grid.spatial_dims and name not in ds.coords:
+            continue  # a dimension without an index coordinate: positions only
+        compared.append(name)
+        if name not in base.variables:
+            continue  # a baseline built without it (by hand or elsewhere): positions only
+        require(set(base[name].dims) == set(ds[name].dims),
+                f"baseline and data coordinate {name!r} have different dims")
+        a = base[name].transpose(*ds[name].dims).values
+        b = ds[name].values
+        require(a.shape == b.shape, f"baseline and data coordinate {name!r} have different "
+                                    "shapes; the baseline was fitted on other locations")
+        if np.issubdtype(a.dtype, np.number) and np.issubdtype(b.dtype, np.number):
+            same = np.allclose(a.astype(float), b.astype(float), rtol=0.0, atol=COORD_ATOL,
+                               equal_nan=True)
+        else:
+            same = np.array_equal(a, b)
+        require(same, f"baseline and data differ in coordinate {name!r}: the baseline was "
+                      "fitted on other locations")
+    return compared
+
+
 def detect(ds: xr.Dataset, *, variable: str | tuple[str, ...], grid: GridSpec,
            definition: DefinitionSpec, baseline_result: BaselineResult,
            provenance: Provenance | None = None) -> XMask:
@@ -173,8 +232,11 @@ def detect(ds: xr.Dataset, *, variable: str | tuple[str, ...], grid: GridSpec,
 
     For ``combination="and_daily"``, `variable` is a tuple aligned with the components: each
     component is compared with its own threshold on its own date, its exceedance is shifted by
-    ``lag_days`` to the reference day, the daily exceedances are combined with AND and only
-    then persistence and gaps are applied. With a lag, the last day is invalid.
+    ``lag_days`` to the reference day, the daily exceedances are combined with AND and only then
+    persistence and gaps are applied. With a lag, the last day is invalid.
+    A non-finite temperature (NaN or +-inf) is missing data (bit ``MISSING_DATA``) and is never
+    an exceedance; ``missing_policy`` decides whether it splits or bridges events, and ``valid``
+    always implies a finite temperature.
     """
     require(isinstance(ds, xr.Dataset), "expected an xarray.Dataset")
     require(isinstance(baseline_result, BaselineResult), "baseline_result must be a BaselineResult")
@@ -189,6 +251,7 @@ def detect(ds: xr.Dataset, *, variable: str | tuple[str, ...], grid: GridSpec,
     base = baseline_result.dataset
     for dim in grid.spatial_dims:
         require(base.sizes[dim] == ds.sizes[dim], f"baseline and data differ in size along {dim}")
+    located = check_same_location(base, ds, grid)
     if units != temperature_units("threshold", base["threshold"].attrs.get("units")):
         raise UnitsError("data and baseline temperature units differ; convert explicitly")
 
@@ -200,6 +263,9 @@ def detect(ds: xr.Dataset, *, variable: str | tuple[str, ...], grid: GridSpec,
         chunks = {d: temps[0].chunksizes[d] for d in grid.spatial_dims}
     # in-base years take their own threshold when the baseline is corrected
     onto = baseline_result._onto(ds[tdim].values, chunks).assign_coords({tdim: ds[tdim]})
+    # the checked locations are the data's: tolerance differences must not reach alignment
+    onto = onto.drop_vars([n for n in located if n in onto.variables]).assign_coords(
+        {n: ds[n].variable for n in located})
 
     domain = ds[grid.domain_mask]
     common = xr.where(~domain, OUTSIDE_DOMAIN, 0)
@@ -209,7 +275,7 @@ def detect(ds: xr.Dataset, *, variable: str | tuple[str, ...], grid: GridSpec,
     reason, exceedance = None, None
     for i, (temp, lag) in enumerate(zip(temps, lags)):
         part = onto.isel({COMPONENT: i}) if combined else onto
-        r = common | xr.where(domain & temp.isnull(), MISSING_DATA, 0)
+        r = common | xr.where(domain & ~np.isfinite(temp), MISSING_DATA, 0)
         r = (r | (part["invalid_reason"] & (BASELINE_UNDEFINED | INSUFFICIENT_SAMPLES)))
         r = r.transpose(*temp.dims).astype(np.uint8)
         e = xr.apply_ufunc(_COMPARE[definition.comparator], temp, part["threshold"],
@@ -262,11 +328,29 @@ def detect(ds: xr.Dataset, *, variable: str | tuple[str, ...], grid: GridSpec,
     })
     if combined:
         out = out.assign_coords({LAG_COORD: (COMPONENT, np.array(lags, dtype=np.int64))})
+    # membership on a day may depend on later (and earlier) days: minimum duration,
+    # gaps. The first and last days detect read bound it, and the attributes survive a later
+    # selection of days, which `XMask.check_invariants` uses to tell a cut run from a wrong one
+    read = {"input_start": str(np.datetime_as_string(out[tdim].values[0])),
+            "input_end": str(np.datetime_as_string(out[tdim].values[-1]))}
+    for name in ("event_membership", "joined_gap"):
+        out[name].attrs.update(read)
     statics = [grid.domain_mask, grid.domain_fraction, grid.cell_measure.var,
                grid.vertical.thickness if grid.vertical else None]
     for name in (*statics, "filled", "segment"):
         if name is not None and name in ds.data_vars:
             out[name] = ds[name]
+    # CF bounds of the spatial coordinates (cell edges): kept so that the 'bounds' attribute the
+    # coordinates carry into the mask names a variable that exists. Bounds along time are not
+    # copied: the mask's time axis may be a daily aggregate of the input's.
+    for coord in list(out.coords.values()):
+        bounds = coord.attrs.get("bounds")
+        if (isinstance(bounds, str) and bounds in ds.variables and bounds not in out.variables
+                and tdim not in ds[bounds].dims):
+            if bounds in ds.coords:
+                out = out.assign_coords({bounds: ds[bounds]})
+            else:
+                out[bounds] = ds[bounds]
     if provenance is None:
         steps = list(daily)
         if "filled" in ds and _STEP_ATTR in ds["filled"].attrs:

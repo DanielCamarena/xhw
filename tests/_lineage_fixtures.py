@@ -89,3 +89,32 @@ def edges(graph, linked_only: bool = True) -> list[tuple[int, int]]:
 
 def column(graph, name):
     return graph.dataset[name].values.tolist()
+
+
+def with_missing(mask: xhw.XMask, cells, *, run_id: str | None = None) -> xhw.XMask:
+    """The same mask with the listed ``(t, *spatial index)`` cells without data (
+    ``valid`` False, ``invalid_reason`` missing data, no exceedance); dims in (time, spatial)
+    order. Used by the censoring tests."""
+    ds = mask.dataset
+    arrays = {name: np.asarray(ds[name].values).copy()
+              for name in ("temperature", "exceedance", "event_membership", "joined_gap",
+                           "valid", "invalid_reason") if name in ds}
+    for index in cells:
+        index = tuple(index)
+        if "temperature" in arrays:
+            arrays["temperature"][index] = np.nan
+        for name in ("exceedance", "event_membership", "joined_gap", "valid"):
+            arrays[name][index] = False
+        arrays["invalid_reason"][index] = MISSING_DATA_BIT
+    for name, values in arrays.items():
+        ds[name] = (ds[name].dims, values, ds[name].attrs)
+    run = run_id or f"{mask.provenance.run_id}-missing"
+    return xhw.XMask.from_dataset(ds, grid=mask.grid, definition=mask.definition,
+                                  baseline=mask.baseline,
+                                  provenance=xhw.Provenance(
+                                      run_id=run, created_utc=mask.provenance.created_utc,
+                                      software=mask.provenance.software,
+                                      inputs=mask.provenance.inputs, parents=()))
+
+
+MISSING_DATA_BIT = 2          # invalid_reason bit of missing data

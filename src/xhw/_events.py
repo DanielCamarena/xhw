@@ -11,18 +11,17 @@ intensities and counted in ``n_missing_days``. Censored events have partial metr
 
 from __future__ import annotations
 
-import warnings
-
 import numpy as np
 import xarray as xr
 
-from ._catalog import EVENT_DIM, EventCatalog, event_rows, index_var
+from ._catalog import EVENT_DIM, EventCatalog, event_rows, index_var, load_layers
 from ._mask import (
     COMPONENT,
     DIFFERENCE,
     LAG_COORD,
     ON_SCALE,
     XMask,
+    check_monitoring_inputs,
     columns,
     component_series,
 )
@@ -30,6 +29,19 @@ from ._schema import check_choice, require
 from ._specs import ProcessingStep, Provenance
 
 CATEGORY_MEANINGS = "none moderate strong severe extreme"
+
+
+def _observed_rows(func, values: np.ndarray) -> np.ndarray:
+    """`func(values, axis=1)` on the rows with at least one value, NaN on the others.
+
+    NumPy warns (nanmean, nanmax) or raises (nanargmax) on a row without values; leaving
+    those rows out keeps the result of the others and needs no warnings filter.
+    """
+    out = np.full(values.shape[0], np.nan, dtype=np.result_type(values.dtype, np.float16))
+    ok = ~np.isnan(values).all(axis=1)
+    if ok.any():
+        out[ok] = func(values[ok], axis=1)
+    return out
 
 
 def _rates(j: np.ndarray, peak: np.ndarray, prev: np.ndarray, has_prev: np.ndarray,
@@ -55,16 +67,21 @@ def _rates(j: np.ndarray, peak: np.ndarray, prev: np.ndarray, has_prev: np.ndarr
     return onset, decline
 
 
-def _metrics(mask: XMask, rows, series: dict, filled) -> dict[str, np.ndarray]:
+def _metrics(mask: XMask, rows, series: dict, filled, valid: np.ndarray | None = None
+             ) -> dict[str, np.ndarray]:
     """Metrics of one series: (time, locations) arrays of temperature, reference and threshold
     aligned on the reference day (component values of day D + lag_days for and_daily).
 
     Events are processed in batches of equal duration, so every statistic is one vectorised
-    reduction over the days of the batch instead of a call per event.
+    reduction over the days of the batch instead of a call per event. `valid` is the (time,
+    locations) validity already loaded by the caller (not recomputed per series); if omitted
+    it is read from the mask.
     """
-    g, ds, d = mask.grid, mask.dataset, mask.definition
-    get = dict(series, valid=columns(ds["valid"], g.time_dim, g.spatial_dims))
-    times = ds[g.time_dim].values
+    g, d = mask.grid, mask.definition
+    if valid is None:
+        valid = columns(mask.dataset["valid"], g.time_dim, g.spatial_dims)
+    get = dict(series, valid=valid)
+    times = mask.dataset[g.time_dim].values
     sign = 1.0 if d.tail == "upper" else -1.0
     extreme = "temperature_max" if d.tail == "upper" else "temperature_min"
     names = ["n_filled_days", "n_missing_days", "peak_date", "intensity_max", "intensity_mean",
@@ -85,74 +102,84 @@ def _metrics(mask: XMask, rows, series: dict, filled) -> dict[str, np.ndarray]:
     by_length = np.argsort(length, kind="stable")
     last = times.size - 1
     pick = np.nanmax if sign > 0 else np.nanmin
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        for pos in np.split(by_length, np.flatnonzero(np.diff(length[by_length])) + 1):
-            c, s, e = col[pos], start[pos], end[pos]
-            size = int(length[pos[0]])
-            rank = np.arange(pos.size)
-            day = s[:, None] + np.arange(size)
-            cell = c[:, None]
-            temp = get["temperature"][day, cell]
-            ref = get["reference"][day, cell]
-            thr = get["threshold"][day, cell]
-            anomaly = temp - ref
-            oriented = sign * anomaly
-            peak = np.nanargmax(oriented, axis=1)
-            rel = temp - thr
+    # Rows without values (an event whose days in the window are all missing: a mask selected
+    # after detect) get NaN and NaT instead of NumPy's warning or error.
+    for pos in np.split(by_length, np.flatnonzero(np.diff(length[by_length])) + 1):
+        c, s, e = col[pos], start[pos], end[pos]
+        size = int(length[pos[0]])
+        rank = np.arange(pos.size)
+        day = s[:, None] + np.arange(size)
+        cell = c[:, None]
+        temp = get["temperature"][day, cell]
+        temp = np.where(np.isfinite(temp), temp, np.nan)   # non-finite = missing
+        ref = get["reference"][day, cell]
+        thr = get["threshold"][day, cell]
+        anomaly = temp - ref
+        oriented = sign * anomaly
+        seen = ~np.isnan(oriented).all(axis=1)
+        peak = np.where(seen, np.argmax(np.where(np.isnan(oriented), -np.inf, oriented),
+                                        axis=1), 0)         # = np.nanargmax where defined
+        rel = temp - thr
 
-            def neighbour(i: np.ndarray):
-                ok = (i >= 0) & (i <= last)
-                i = np.clip(i, 0, last)
-                ok &= get["valid"][i, c]
-                return ok, sign * (get["temperature"][i, c] - get["reference"][i, c])
+        def neighbour(i: np.ndarray):
+            ok = (i >= 0) & (i <= last)
+            i = np.clip(i, 0, last)
+            ok &= get["valid"][i, c]
+            return ok, sign * (get["temperature"][i, c] - get["reference"][i, c])
 
-            has_prev, prev = neighbour(s - 1)
-            has_next, nxt = neighbour(e + 1)
-            onset, decline = _rates(oriented, peak, prev, has_prev, nxt, has_next)
-            batch = {
-                "n_filled_days": filled[day, cell].sum(axis=1) if filled is not None
-                else np.zeros(pos.size, np.int64),
-                "n_missing_days": np.isnan(temp).sum(axis=1),
-                "peak_date": times[s + peak],
-                "intensity_max": anomaly[rank, peak],
-                "intensity_mean": np.nanmean(anomaly, axis=1),
-                "intensity_std": np.nanstd(anomaly, axis=1),
-                "intensity_cumulative": np.nansum(anomaly, axis=1),
-                "intensity_max_rel_threshold": rel[rank, peak],
-                "intensity_mean_rel_threshold": np.nanmean(rel, axis=1),
-                "intensity_cumulative_rel_threshold": np.nansum(rel, axis=1),
-                extreme: pick(temp, axis=1),
-                "temperature_mean": np.nanmean(temp, axis=1),
-                "rate_onset": onset,
-                "rate_decline": decline,
-            }
-            if d.category_scheme is not None:
-                scale = thr - ref
-                ratio = np.where(scale != 0, rel / np.where(scale != 0, scale, 1), np.nan)
-                cats = np.floor(1.0 + ratio)
-                finite = np.isfinite(cats)
-                top = np.where(finite.any(axis=1), np.nanmax(cats, axis=1), 0)
-                batch["category_max"] = np.minimum(4, np.maximum(0, top)).astype(np.int64)
-                for k in (1, 2, 3):
-                    batch[f"days_category_{k}"] = (cats == k).sum(axis=1)
-                batch["days_category_4"] = (cats >= 4).sum(axis=1)
-            for k, values in batch.items():
-                if k not in out:
-                    out[k] = np.empty(n, dtype=values.dtype)
-                out[k][pos] = values
+        has_prev, prev = neighbour(s - 1)
+        has_next, nxt = neighbour(e + 1)
+        onset, decline = _rates(oriented, peak, prev, has_prev, nxt, has_next)
+        batch = {
+            "n_filled_days": filled[day, cell].sum(axis=1) if filled is not None
+            else np.zeros(pos.size, np.int64),
+            "n_missing_days": (~np.isfinite(temp)).sum(axis=1),
+            "peak_date": np.where(seen, times[s + peak], np.array("NaT", times.dtype)),
+            "intensity_max": anomaly[rank, peak],
+            "intensity_mean": _observed_rows(np.nanmean, anomaly),
+            "intensity_std": _observed_rows(np.nanstd, anomaly),
+            "intensity_cumulative": _observed_rows(np.nansum, anomaly),
+            "intensity_max_rel_threshold": rel[rank, peak],
+            "intensity_mean_rel_threshold": _observed_rows(np.nanmean, rel),
+            "intensity_cumulative_rel_threshold": _observed_rows(np.nansum, rel),
+            extreme: _observed_rows(pick, temp),
+            "temperature_mean": _observed_rows(np.nanmean, temp),
+            "rate_onset": onset,
+            "rate_decline": decline,
+        }
+        if d.category_scheme is not None:
+            # float64: a low-precision input would overflow the ratio and lose the category;
+            # a ratio that still overflows is an extreme category (4), as days_category_4
+            scale = (thr - ref).astype(np.float64)
+            with np.errstate(over="ignore"):         # NumPy's error state is per thread
+                ratio = np.where(scale != 0, rel.astype(np.float64)
+                                 / np.where(scale != 0, scale, 1), np.nan)
+            cats = np.floor(1.0 + ratio)
+            top = _observed_rows(np.nanmax, cats)
+            top = np.where(np.isnan(top), 0, top)       # no category on any day
+            batch["category_max"] = np.minimum(4, np.maximum(0, top)).astype(np.int64)
+            for k in (1, 2, 3):
+                batch[f"days_category_{k}"] = (cats == k).sum(axis=1)
+            batch["days_category_4"] = (cats >= 4).sum(axis=1)
+        for k, values in batch.items():
+            if k not in out:
+                out[k] = np.empty(n, dtype=values.dtype)
+            out[k][pos] = values
     return out
 
 
-def _all_metrics(mask: XMask, rows) -> tuple[dict[str, np.ndarray], tuple[str, ...]]:
+def _all_metrics(mask: XMask, rows, loaded: xr.Dataset
+                 ) -> tuple[dict[str, np.ndarray], tuple[str, ...]]:
     """Metrics per event; for ``and_daily`` per event and component (dims event, component).
-    Counts of the joint row (``n_filled_days``) stay 1-D.
-    """
-    g, ds = mask.grid, mask.dataset
-    filled = columns(ds["filled"], g.time_dim, g.spatial_dims) if "filled" in ds else None
-    series = component_series(ds, mask.definition, g.time_dim, g.spatial_dims,
+    Counts of the joint row (``n_filled_days``) stay 1-D. `loaded` is the in-memory dataset of
+    `load_layers`; nothing is evaluated here."""
+    g = mask.grid
+    filled = (columns(loaded["filled"], g.time_dim, g.spatial_dims)
+              if "filled" in loaded else None)
+    valid = columns(loaded["valid"], g.time_dim, g.spatial_dims)
+    series = component_series(loaded, mask.definition, g.time_dim, g.spatial_dims,
                               ("temperature", "reference", "threshold"))
-    per = [_metrics(mask, rows, s, filled) for s in series]
+    per = [_metrics(mask, rows, s, filled, valid) for s in series]
     if mask.definition.combination != "and_daily":
         return per[0], (EVENT_DIM,)
     out = {k: np.stack([m[k] for m in per], axis=1).reshape(len(rows), len(per))
@@ -170,12 +197,21 @@ def build_catalog(mask: XMask, *, analysis_mode: str,
                   provenance: Provenance | None = None) -> EventCatalog:
     """Build the EventCatalog of `mask` (computes the mask data; catalogs are eager).
 
+    Materialisation: the four boolean layers, ``temperature``, ``reference``, ``threshold`` and
+    ``filled`` (and ``segment`` of a forecast mask) are evaluated together by a single call
+    (a lazy source runs once) and kept in memory as full (time, locations) arrays, whose
+    sizes add up. The peak is higher: the metrics also allocate temporary buffers proportional
+    to the event days and the series (no factor is promised). Nothing else of the mask is loaded.
+
     ``retrospective``: qualified events only. ``monitoring``: also edge candidates. The
     baseline must be available before the window in monitoring mode.
     """
     require(isinstance(mask, XMask), "mask must be an XMask")
     check_choice("analysis_mode", analysis_mode, ("retrospective", "monitoring"))
-    rows = event_rows(mask, analysis_mode)
+    if analysis_mode == "monitoring":
+        check_monitoring_inputs(mask)
+    loaded = load_layers(mask, ("temperature", "reference", "threshold", "filled"))
+    rows = event_rows(mask, analysis_mode, loaded)
     times = mask.dataset[mask.grid.time_dim].values
     n = len(rows)
     field = list(zip(*(r.fields for r in rows))) if rows else [[] for _ in range(7)]
@@ -197,7 +233,7 @@ def build_catalog(mask: XMask, *, analysis_mode: str,
     ds = xr.Dataset(data)
     if "temperature" in mask.dataset:
         units = mask.dataset["temperature"].attrs["units"]
-        metrics, dims = _all_metrics(mask, rows)
+        metrics, dims = _all_metrics(mask, rows, loaded)
         if len(dims) == 2:
             comps = mask.definition.components
             lags = np.array([c.lag_days for c in comps], np.int64)

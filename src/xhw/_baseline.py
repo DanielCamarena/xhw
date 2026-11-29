@@ -14,7 +14,6 @@ threshold, estimated without that year's dates.
 from __future__ import annotations
 
 import math
-import warnings
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -29,6 +28,7 @@ from ._errors import (
     UnitsError,
     ValidationError,
     XHWDataQualityWarning,
+    warn,
 )
 from ._mask import (
     COMPONENT,
@@ -97,7 +97,7 @@ def doy_positions(times, policy: str) -> np.ndarray:
     if policy == "hobday_366_interp":
         return _LEAP_MONTH_OFFSETS[index.month.to_numpy() - 1] + index.day.to_numpy()
     if policy == "calendar_doy":
-        return index.dayofyear.to_numpy()
+        return index.day_of_year.to_numpy()
     raise ValidationError(f"leap_day_policy {policy!r} has no day-of-year positions")
 
 
@@ -123,20 +123,24 @@ def _reasons(count: np.ndarray, min_samples: int) -> np.ndarray:
 
 
 def _stats(sample: np.ndarray, pct: float, method: str):
+    sample = np.where(np.isfinite(sample), sample, np.nan)  # +-inf is missing data
     count = np.isfinite(sample).sum(axis=0).astype(np.int32)
     if sample.shape[0] == 0:
         nan = np.full(sample.shape[1], np.nan)
         return nan, nan.copy(), count
+    # Columns without data stay NaN (flagged by _reasons). They are kept out of the NumPy
+    # reductions instead of silencing the warning: this runs inside Dask threads, where
+    # warnings.catch_warnings is not thread-safe and let the warning through at random.
+    has = count > 0
+    ref = np.divide(np.where(np.isnan(sample), 0.0, sample).sum(axis=0), count,
+                    out=np.full(sample.shape[1], np.nan), where=has)  # = np.nanmean
     complete = count == sample.shape[0]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN columns -> NaN, flagged
-        if complete.all():  # same values; nanpercentile loops over columns in Python
-            thr = np.percentile(sample, pct, axis=0, method=method)
-        else:
-            thr = np.empty(sample.shape[1])
-            thr[complete] = np.percentile(sample[:, complete], pct, axis=0, method=method)
-            thr[~complete] = np.nanpercentile(sample[:, ~complete], pct, axis=0, method=method)
-        ref = np.nanmean(sample, axis=0)
+    if complete.all():  # same values; nanpercentile loops over columns in Python
+        return np.percentile(sample, pct, axis=0, method=method), ref, count
+    thr = np.full(sample.shape[1], np.nan)
+    partial = ~complete & has
+    thr[complete] = np.percentile(sample[:, complete], pct, axis=0, method=method)
+    thr[partial] = np.nanpercentile(sample[:, partial], pct, axis=0, method=method)
     return thr, ref, count
 
 
@@ -264,10 +268,27 @@ def require_single_time_chunk(da: xr.DataArray, time_dim: str, what: str) -> Non
     )
 
 
+def located_domain(ds: xr.Dataset, grid: GridSpec) -> xr.DataArray:
+    """The domain mask with the spatial role variables (lat, lon, depth, along) as coordinates,
+    also when the input stores them as data variables (``GridSpec.check`` admits both): a fitted
+    baseline records where it was fitted, and `detect` compares it."""
+    domain = ds[grid.domain_mask]
+    roles = (grid.coords.lat, grid.coords.lon, grid.coords.depth, grid.coords.along)
+    extra = {n: ds[n] for n in roles
+             if n is not None and n in ds.data_vars and n not in domain.coords
+             and set(ds[n].dims) <= set(grid.spatial_dims)}
+    return domain.assign_coords(extra) if extra else domain
+
+
 def _reference_mask(times: np.ndarray, baseline: BaselineSpec) -> np.ndarray:
-    start = np.datetime64(parse_iso_utc("reference start", baseline.reference_period[0]), "ns")
-    end = parse_iso_utc("reference end", baseline.reference_period[1]) + timedelta(days=1)
-    return (times >= start) & (times < np.datetime64(end, "ns"))
+    """Days inside the reference period: [start, end + 1 day). Compared in microseconds, not
+    nanoseconds: a limit outside 1677-2262 cast to nanoseconds wraps around; a time
+    floored to the microsecond keeps its side of a bound that is a whole microsecond."""
+    start = np.datetime64(parse_iso_utc("reference start", baseline.reference_period[0]), "us")
+    end = np.datetime64(parse_iso_utc("reference end", baseline.reference_period[1])
+                        + timedelta(days=1), "us")
+    t = np.asarray(times).astype("datetime64[us]")
+    return (t >= start) & (t < end)
 
 
 def _to_units(value: float, units: str, target: str) -> float:
@@ -279,7 +300,10 @@ def _to_units(value: float, units: str, target: str) -> float:
 # --- quality warnings ----------------------------------------------------------------
 
 
-def _quality_warnings(baseline, definition, pct, in_ref, doy_mode, count, domain) -> None:
+def _quality_warnings(baseline, definition, pct, in_ref, doy_mode, count, domain,
+                      stacklevel: int) -> None:
+    """`stacklevel`: frames from the caller of this function up to the code that called
+    `fit_baseline` (3 from `_fit`, 4 from `fit_dynamic`), so the warning points there."""
     start = parse_iso_utc("start", baseline.reference_period[0])
     end = parse_iso_utc("end", baseline.reference_period[1])
     years = ((end - start).days + 1) / 365.25
@@ -310,7 +334,8 @@ def _quality_warnings(baseline, definition, pct, in_ref, doy_mode, count, domain
             rel_se = 100 * math.sqrt((1 - q) / (n * q))
             notes.append(f"with n={n} samples: ~{n * q:.0f} expected exceedances, relative "
                          f"standard error of their frequency ~{rel_se:.0f}%")
-    warnings.warn("baseline sampling: " + "; ".join(notes), XHWDataQualityWarning, stacklevel=3)
+    warn("baseline sampling: " + "; ".join(notes), XHWDataQualityWarning,
+         stacklevel=stacklevel + 1)
 
 
 # --- container -------------------------------------------------------------------------------
@@ -330,6 +355,9 @@ class BaselineResult:
     baseline: BaselineSpec
     definition: DefinitionSpec
     provenance: Provenance
+    #: schema version of the product: the one of this package for a built result, the one of
+    #: the file for a read one (rewriting it keeps that label)
+    schema_version: str = SCHEMA_VERSIONS["BaselineResult"]
 
     @classmethod
     def from_dataset(cls, ds: xr.Dataset, *, grid: GridSpec | None = None,
@@ -338,8 +366,10 @@ class BaselineResult:
                      provenance: Provenance | None = None, copy: bool = False) -> BaselineResult:
         require(isinstance(ds, xr.Dataset), "expected an xarray.Dataset")
         given = [grid, baseline, definition, provenance]
+        version = SCHEMA_VERSIONS["BaselineResult"]
         if all(spec is None for spec in given):
             check_entity(ds, "BaselineResult")
+            version = str(ds.attrs["xhw_schema_version"])
             grid = GridSpec.from_dict(load_attr_json(ds, "xhw_grid"))
             baseline = BaselineSpec.from_dict(load_attr_json(ds, "xhw_baseline"))
             definition = DefinitionSpec.from_dict(load_attr_json(ds, "xhw_definition"))
@@ -350,7 +380,8 @@ class BaselineResult:
             raise ValidationError("pass all of grid, baseline, definition and provenance, or none")
         ds = strip_xhw_attrs(ds.copy(deep=True) if copy else ds)
         _check_structure(ds, grid, baseline, definition)
-        return cls(read_only(ds), grid, baseline, definition, provenance)
+        return cls(read_only(ds), grid, baseline, definition, provenance,
+                   schema_version=version)
 
     @property
     def dataset(self) -> xr.Dataset:
@@ -459,7 +490,7 @@ class BaselineResult:
         ds.attrs.update({
             "Conventions": CONVENTIONS,
             "xhw_schema": "BaselineResult",
-            "xhw_schema_version": SCHEMA_VERSIONS["BaselineResult"],
+            "xhw_schema_version": self.schema_version,
             "xhw_grid": self.grid.to_json(),
             "xhw_baseline": self.baseline.to_json(),
             "xhw_definition": self.definition.to_json(),
@@ -696,9 +727,9 @@ def _fit(ds, *, variable, grid, baseline, definition, provenance=None, replica=N
         cells = math.prod(ds.sizes[d] for d in grid.spatial_dims) * len(names)
         size = cells * len(years) * (N_DOY if doy_mode else 1) * 13
         if size > _BY_YEAR_WARN_BYTES:
-            warnings.warn(f"in_base_correction={correction!r}: the per-year thresholds of "
-                          f"{len(years)} years need ~{size / 1e9:.1f} GB ", stacklevel=3)
-    domain = ds[grid.domain_mask]
+            warn(f"in_base_correction={correction!r}: the per-year thresholds of "
+                          f"{len(years)} years need ~{size / 1e9:.1f} GB", stacklevel=3)
+    domain = located_domain(ds, grid)
     out_dims = [DOY] if doy_mode else []
     fitted = []
     for name, pct in zip(names, pcts):
@@ -717,9 +748,11 @@ def _fit(ds, *, variable, grid, baseline, definition, provenance=None, replica=N
         )
         if count.chunks is None:  # data-dependent checks only when already computed
             inside = domain.broadcast_like(count).transpose(*count.dims).values
-            _quality_warnings(baseline, definition, pct, in_ref, doy_mode, count.values, inside)
+            _quality_warnings(baseline, definition, pct, in_ref, doy_mode, count.values, inside,
+                              stacklevel=3)
         else:
-            _quality_warnings(baseline, definition, pct, in_ref, doy_mode, None, None)
+            _quality_warnings(baseline, definition, pct, in_ref, doy_mode, None, None,
+                              stacklevel=3)
         fits = (thr, ref, count, reason)
         if year_sets is not None:
             by_kwargs = {k: v for k, v in kwargs.items() if k != "sets"}

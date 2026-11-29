@@ -21,7 +21,7 @@ python examples/synthetic_peru.py --output-dir results/synthetic_peru
 python examples/api_walkthrough.py
 ```
 
-To install a built wheel, use `python -m pip install dist/xhw-0.0.1-py3-none-any.whl`.
+To install a built wheel, use `python -m pip install dist/xhw-0.1.0-py3-none-any.whl`.
 Commands work in PowerShell and POSIX shells; quote paths containing spaces.
 Each tutorial writes figures and a `report.json` with its parameters, source,
 software versions, code fingerprints and review status. Execution metadata belongs
@@ -43,8 +43,11 @@ Graphical helpers belong to examples, not the installed xHW API.
 
 Scripts use public checks for grid, baseline, masks, temporal catalogs, objects and
 genealogy. `check_against` checks correspondence between stages. Spec JSON and product
-Dataset/NetCDF round trips preserve their declared fields and identifiers. All xHW
-entity schemas use version `0.1`, independently of package version `0.0.1`.
+Dataset/NetCDF round trips preserve their declared fields and identifiers. Each entity
+schema has its own version, independent of the package version; it rises only when a file
+may hold something the previous release does not know, and the current ones are listed in
+the [changelog](../CHANGELOG.md#schema-versions). A product read from a file keeps the
+version of that file when written again.
 See [Validation](VALIDATION.md) for test coverage and
 [the API reference](API.md) for methods and failure modes.
 
@@ -59,7 +62,7 @@ Build outside a synchronised folder when possible:
 ```bash
 python -m build
 python tools/audit_package.py --dist-dir dist
-python -m twine check dist/xhw-0.0.1-py3-none-any.whl dist/xhw-0.0.1.tar.gz
+python -m twine check dist/xhw-0.1.0-py3-none-any.whl dist/xhw-0.1.0.tar.gz
 ```
 
 The sdist includes documentation, figures, scripts, notebooks and optional example
@@ -74,7 +77,7 @@ not climate findings. The synthetic Peru field approximates selected OISST stati
 and does not reproduce its observations.
 
 Short daily patches can remain in a graph after the tracker suppresses their identities.
-Exporting them as a fully qualified catalog can fail its minimum-duration invariant;
+The graph keeps them, marked by `event_qualified`, and its catalog export leaves them out;
 see [catalog qualification](OBJECTS.md#catalog-export-qualification).
 Missing observations, interpolation, joined temporal gaps and spatially added cells
 remain distinct. Splits and merges describe the chosen overlap rules, not physical causes.

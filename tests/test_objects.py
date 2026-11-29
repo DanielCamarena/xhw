@@ -5,6 +5,8 @@
 container.
 """
 
+import warnings
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -48,10 +50,10 @@ def test_patches_are_numbered_per_day_in_raster_order_and_tabulated():
     assert ds["object_area"].values.tolist() == [4.0, 1.0, 1.0]
 
 
-def test_default_recipe_discards_patches_smaller_than_five_percent_of_the_domain():
+def test_default_recipe_discards_patches_of_fewer_than_four_cells():
     exc = np.zeros(SHAPE, bool)
-    exc[0, 0, 0:3] = True          # 3 cells = 4.7 % of 64: dropped
-    exc[0, 4, 0:4] = True          # 4 cells = 6.25 %: kept
+    exc[0, 0, 0:3] = True          # 3 cells: dropped
+    exc[0, 4, 0:4] = True          # 4 cells: kept (`>=`)
     mask = make_mask(exc, unit_measure=True)
     obj = xhw.build_objects(mask)
     obj.check_invariants()
@@ -61,6 +63,29 @@ def test_default_recipe_discards_patches_smaller_than_five_percent_of_the_domain
     assert obj.recipe == xhw.SpatialRecipe.default()
 
 
+def test_the_default_cut_does_not_depend_on_the_size_of_the_domain():
+    # the same 4-cell patch survives in a 6 x 6 and in a 60 x 60 domain; 5 % of the domain
+    # (the default of xHW 0.0.1) keeps it in the small one and drops it in the large one
+    fraction = seg(area=xhw.MinArea(kind="domain_fraction", value=5.0))
+    for n, kept_by_fraction in ((6, True), (60, False)):
+        exc = np.zeros((1, n, n), bool)
+        exc[0, 0, 0:4] = True
+        mask = make_mask(exc, unit_measure=True)
+        assert values(xhw.build_objects(mask), "label")[0, 0, 0:4].all()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", xhw.XHWDataQualityWarning)
+            by_fraction = build(mask, fraction)
+        assert bool(values(by_fraction, "label")[0, 0, 0:4].all()) is kept_by_fraction
+
+
+def test_a_cell_count_ignores_the_area_of_the_cells():
+    exc = np.zeros((1, 6, 6), bool)
+    exc[0, 0, 0:3] = True          # 3 cells, whatever their area in km2
+    exc[0, 3, 0:4] = True          # 4 cells
+    obj = build(make_mask(exc), seg(area=xhw.MinArea(kind="cells", value=4.0)))
+    assert obj.dataset["object_cells"].values.tolist() == [4]
+
+
 def test_the_domain_fraction_uses_the_area_of_the_valid_domain_not_the_cell_count():
     exc = np.zeros((1, 6, 6), bool)
     exc[0, 0, 0] = True            # 1 cell
@@ -68,11 +93,12 @@ def test_the_domain_fraction_uses_the_area_of_the_valid_domain_not_the_cell_coun
     mask = make_mask(exc)
     area = mask.dataset["cell_area"].values
     assert 2 * area[3, 0] > 0.05 * area.sum() > area[0, 0]
-    lab = values(xhw.build_objects(mask), "label")
+    five = seg(area=xhw.MinArea(kind="domain_fraction", value=5.0))
+    lab = values(build(mask, five), "label")
     assert lab[0, 3, 0] == 1 and not lab[0, 0].any()
     land = np.ones((6, 6), bool)
     land[:, 3:] = False            # half of the domain is land: 5 % of 18 cells = 0.9 cells
-    half = xhw.build_objects(make_mask(exc, domain=land, unit_measure=True))
+    half = build(make_mask(exc, domain=land, unit_measure=True), five)
     assert values(half, "label")[0, 0, 0] == 1             # the single cell now survives
 
 
@@ -109,6 +135,9 @@ def test_a_minimum_area_that_discards_most_patches_warns():
     (xhw.MinArea(kind="domain_fraction", value=3.1), {4}),
     (xhw.MinArea(kind="percentile", value=50.0), {3, 4}),          # median of 1..4 = 2.5
     (xhw.MinArea(kind="percentile", value=0.0), {1, 2, 3, 4}),
+    (xhw.MinArea(kind="cells", value=1.0), {1, 2, 3, 4}),
+    (xhw.MinArea(kind="cells", value=3.0), {3, 4}),               # `>=`: 3 cells survive
+    (xhw.MinArea(kind="cells", value=4.0), {4}),
 ])
 def test_minimum_area_kinds_on_patches_of_one_to_four_cells(area, kept):
     exc = np.zeros((1, 10, 10), bool)
@@ -162,11 +191,14 @@ def test_a_percentile_in_monitoring_needs_a_frozen_calibration_sample():
     percentile = recipe(seg(area=xhw.MinArea(kind="percentile", value=50.0)))
     with pytest.raises(xhw.ValidationError, match="calibration"):
         xhw.build_objects(mask, recipe=percentile, analysis_mode="monitoring")
-    # the cut comes from the calibration areas only: 50 % of [2, 4, 6, 8] = 5 cells
-    obj = xhw.build_objects(mask, recipe=percentile, analysis_mode="monitoring",
-                            calibration=np.array([2.0, 4.0, 6.0, 8.0]))
+    # an array of areas has no dates: monitoring cannot check it against the window
+    with pytest.raises(xhw.ValidationError, match="an array of areas has no dates"):
+        xhw.build_objects(mask, recipe=percentile, analysis_mode="monitoring",
+                          calibration=np.array([1.0, 2.0, 3.0]))
+    # retrospective: the cut comes from the calibration areas only: 50 % of [2, 4, 6, 8] = 5
+    obj = xhw.build_objects(mask, recipe=percentile, calibration=np.array([2.0, 4.0, 6.0, 8.0]))
     assert obj.dataset.sizes["object"] == 0
-    obj = xhw.build_objects(mask, recipe=percentile, analysis_mode="monitoring",
+    obj = xhw.build_objects(mask, recipe=percentile,
                             calibration=np.array([1.0, 2.0, 3.0]))   # median 2 cells: keeps 3
     assert obj.dataset["object_cells"].values.tolist() == [3, 3]
 
@@ -175,12 +207,18 @@ def test_a_calibration_object_field_gives_its_patch_areas_and_units_must_agree()
     exc = np.zeros((2, 8, 8), bool)
     exc[:, 0, 0:3] = True
     mask = make_mask(exc, unit_measure=True)
-    reference = xhw.build_objects(mask, recipe=recipe(seg()))
+    # the frozen sample comes from days before the monitoring window
+    reference = xhw.build_objects(make_mask(exc, unit_measure=True, start="1999-12-01"),
+                                  recipe=recipe(seg()))
     percentile = recipe(seg(area=xhw.MinArea(kind="percentile", value=90.0)))
     obj = xhw.build_objects(mask, recipe=percentile, analysis_mode="monitoring",
                             calibration=reference)
     assert obj.dataset.sizes["object"] == 2        # cut = 3 cells (all calibration patches are 3)
-    other = make_mask(exc)                         # area measure in object tracking
+    same_window = xhw.build_objects(mask, recipe=recipe(seg()))
+    with pytest.raises(xhw.ValidationError, match="must end before the window"):
+        xhw.build_objects(mask, recipe=percentile, analysis_mode="monitoring",
+                          calibration=same_window)
+    other = make_mask(exc)                         # area measure in m2
     with pytest.raises(xhw.ValidationError, match="calibration areas are in"):
         xhw.build_objects(other, recipe=percentile, analysis_mode="monitoring",
                           calibration=reference)

@@ -27,7 +27,7 @@ from . import _track
 from ._errors import NotSupportedError
 from ._lineage import LinkPolicy, field_arrays
 from ._mask import XMask
-from ._objects import ObjectField, _assemble, build_geometry
+from ._objects import AREA_BOUNDS, ObjectField, _assemble, build_geometry
 from ._schema import require
 from ._specs import ProcessingStep, Provenance
 
@@ -124,5 +124,9 @@ def partition_merges(objects: ObjectField, mask: XMask, *,
                                                 ("n_partitioned", n_split))),))
     # the cells do not change: the processed mask of the objects is passed as it is (with a
     # track step `_assemble` derives it again from the recomputed tracks)
+    # the areas keep the calibration sample of the objects they come from
+    area = objects.dataset["object_area"] if "object_area" in objects.dataset else None
     return _assemble(mask, objects.recipe, objects.analysis_mode, provenance, source, processed,
-                     out, weights, unit, build_geometry(md, g)[2], md[g.time_dim].values, order)
+                     out, weights, unit, build_geometry(md, g)[2], md[g.time_dim].values, order,
+                     bounds=None if area is None else {k: area.attrs[k] for k in (
+                         *AREA_BOUNDS, "bounds_version") if k in area.attrs})

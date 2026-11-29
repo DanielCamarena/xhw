@@ -12,14 +12,13 @@ entity.
 from __future__ import annotations
 
 import dataclasses
-import warnings
 
 import numpy as np
 import xarray as xr
 
 from ._baseline import BaselineResult, _fit
 from ._detect import detect
-from ._errors import XHWDataQualityWarning
+from ._errors import held_warnings, warn_once
 from ._schema import CONVENTIONS, require
 from ._specs import GridSpec, ProcessingStep, Provenance
 
@@ -32,13 +31,15 @@ def in_base_rates(ds: xr.Dataset, *, variable: str | tuple[str, ...], grid: Grid
     """Annual exceedance and event-day frequencies per location, Zhang et al. (2005).
 
     For every calendar year of `ds`, ``exceedance_frequency`` and ``event_day_frequency`` are
-    the fractions of valid days that exceed the threshold or belong to an event (only valid
-    days are counted). Each is the mean over the m - 1 replicas in which every reference year
-    takes the threshold fitted with that year replaced by another reference year; years
-    outside the reference keep the ordinary threshold (they differ between replicas only
-    through events that cross into a reference year). `ds` must be the data `baseline_result`
-    was fitted on: the ordinary threshold is refitted and compared. Cost: about m^2 threshold
-    fits and m - 1 runs of `detect`.
+    the fractions of valid days that exceed the threshold or belong to an event (only valid days
+    are counted). Each is the mean over the m - 1 replicas in which every reference year takes
+    the threshold fitted with that year replaced by another reference year; years outside the
+    reference keep the ordinary threshold (they differ between replicas only through events that
+    cross into a reference year). `ds` must be the data `baseline_result` was fitted on: the
+    ordinary threshold is refitted and compared. Materialisation: the comparison reads both
+    threshold fields with ``.values`` (one (day of year, locations) array each; computed once, at
+    the first replica) and every replica's `detect` output is reduced by year lazily. Cost:
+    about m^2 threshold fits and m - 1 runs of `detect`.
     """
     require(isinstance(ds, xr.Dataset), "expected an xarray.Dataset")
     require(isinstance(baseline_result, BaselineResult), "baseline_result must be a BaselineResult")
@@ -51,8 +52,7 @@ def in_base_rates(ds: xr.Dataset, *, variable: str | tuple[str, ...], grid: Grid
     replicas = len(baseline.reference_years) - 1
     tdim = grid.time_dim
     totals = None
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", XHWDataQualityWarning)  # already raised by fit_baseline
+    with held_warnings() as held:  # the m - 1 refits repeat their warnings: given once below
         for k in range(replicas):
             fit = _fit(ds, variable=variable, grid=grid, baseline=zhang, definition=definition,
                        provenance=baseline_result.provenance, replica=k)
@@ -69,6 +69,7 @@ def in_base_rates(ds: xr.Dataset, *, variable: str | tuple[str, ...], grid: Grid
                      mask["exceedance"].groupby(year).sum(tdim) / n_valid,
                      (mask["event_membership"] & valid).groupby(year).sum(tdim) / n_valid)
             totals = parts if totals is None else tuple(a + b for a, b in zip(totals, parts))
+    warn_once(held, stacklevel=2)
     n_valid, exceed, event = (a / replicas for a in totals)
     dims = (YEAR_DIM, *grid.spatial_dims)
     out = xr.Dataset({

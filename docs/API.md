@@ -2,7 +2,7 @@
 
 [Index](README.md) · [Processing guide](PIPELINE.md) · [Examples](TUTORIALS.md)
 
-This reference covers all **44** exports in `xhw.__all__`, inspected against the installed publication **0.0.1**. Signatures below are real signatures, including defaults and keyword-only arguments. Private storage constructors are shown for completeness; create scientific products using factories or `from_dataset`.
+This reference covers all **44** exports in `xhw.__all__`, inspected against the installed publication **0.1.0**. Signatures below are real signatures, including defaults and keyword-only arguments. Private storage constructors are shown for completeness; create scientific products using factories or `from_dataset`.
 
 ## Shared conventions
 
@@ -14,7 +14,7 @@ Scientific products provide `.dataset`, `.to_dataset()` and `.from_dataset(...)`
 
 For NetCDF persistence use `product.to_dataset().to_netcdf(...)`, then read the Dataset with xarray and use the matching `from_dataset`. Entity schema and package versions are independent. A newer schema minor may warn, whereas an incompatible major is rejected. Field-dependent graph maps after reading can use an explicitly supplied aligned field; see `LineageGraph.maps` below.
 
-Known limitation: tracking duration filtering does not delete short daily patch labels; graph-derived catalog export rejects components below the mask minimum. Graph analysis remains available; see [the observed export constraint](OBJECTS.md#catalog-export-qualification).
+Known limitation: tracking duration filtering does not delete short daily patch labels, so the graph keeps components shorter than the track minimum. `to_event_catalog` exports only the qualified events (`event_qualified`, at least the track minimum) and still rejects a qualified event shorter than the mask definition's minimum and not cut by the window, for example with the default track minimum of 1 day and a definition of 5 days. Graph analysis remains available; see [the observed export constraint](OBJECTS.md#catalog-export-qualification).
 
 ## Subdaily preparation
 
@@ -24,7 +24,7 @@ Known limitation: tracking duration filtering does not delete short daily patch 
 xhw.aggregate_daily(ds: 'xr.Dataset', *, variable: 'str', statistic: 'str', sampling: 'str', input_clock: 'str', day_definition: 'str', time_dim: 'str' = 'time', min_samples_per_day: 'int | None' = None, name: 'str | None' = None) -> 'xr.Dataset'
 ```
 
-Aggregate a regularly sampled variable to max/min/mean on a declared UTC or fixed-offset day. Returns a Dataset with daily temperature, valid sample counts and aggregation metadata; incomplete days are NaN. Period-ending stamps belong to the preceding interval. Units are preserved. Raises ValidationError for irregular sampling, absent variables, bad clocks or incompatible options.
+Aggregate a regularly sampled variable to max/min/mean on a declared UTC or fixed-offset day. Returns a Dataset with daily temperature, valid sample counts and aggregation metadata; a day with fewer finite samples than `min_samples_per_day` (by default, every sample of the day) is NaN. Period-ending stamps belong to the preceding interval. Units are preserved. Raises ValidationError for irregular sampling, absent variables, bad clocks or incompatible options.
 
 ```python
 daily = xhw.aggregate_daily(hourly, variable="mx2t", statistic="max",
@@ -37,7 +37,7 @@ daily = xhw.aggregate_daily(hourly, variable="mx2t", statistic="max",
 xhw.interpolate_gaps(ds: 'xr.Dataset', *, variable: 'str', grid: 'GridSpec', max_days: 'int', max_filled_fraction: 'float') -> 'xr.Dataset'
 ```
 
-Fill only interior temperature NaN runs up to max_days. Returns a new Dataset with filled evidence and low-data-quality flags when max_filled_fraction is exceeded. These are preprocessing limits, not detector event gaps. Observed-only baseline quantiles exclude filled values. Each temporal series is materialized for interpolation.
+Fill only interior runs of non-finite temperature (NaN, `+inf`, `-inf`) up to max_days. Returns a new Dataset with filled evidence and low-data-quality flags when max_filled_fraction is exceeded. These are preprocessing limits, not detector event gaps. Observed-only baseline quantiles exclude filled values. Each temporal series is materialized for interpolation.
 
 ```python
 prepared = xhw.interpolate_gaps(ds, variable="sst", grid=grid,
@@ -368,7 +368,7 @@ to_json(self) -> 'str'
 xhw.GridSpec(*, support: "Literal['point', 'line', 'surface', 'volume']", topology: "Literal['none', 'transect', 'structured', 'unstructured']", time_dim: 'str', spatial_dims: 'tuple[str, ...]', coords: 'CoordRoles', calendar: 'str', frequency: "Literal['1D']", time_axes: "Literal['single', 'forecast']", periodic_x: 'bool', cell_measure: 'CellMeasure', vertical: 'VerticalSpec | None', domain: "Literal['ocean', 'land', 'air_over_ocean', 'air_over_land']", domain_mask: 'str', domain_fraction: 'str | None', native: 'NativeGrid') -> None
 ```
 
-Temperature support/topology, dimension names, coordinate roles, daily frequency/calendar, time axes, periodic longitude, physical weights and domain. check(ds) validates names, axes, geometry and relevant metadata; no mandatory regridding is performed. See _data.py for complete surface and volume constructors.
+Temperature support/topology, dimension names, coordinate roles, daily frequency/calendar, time axes, periodic longitude, physical weights and domain. check(ds) validates names, axes, geometry and relevant metadata; no mandatory regridding is performed. See [profiles.py](../examples/profiles.py) for complete surface and point constructors.
 
 ```python
 grid.check(ds)
@@ -422,7 +422,7 @@ to_json(self) -> 'str'
 xhw.DefinitionSpec(*, profile: 'str', phenomenon: "Literal['mhw', 'mcs', 'ahw']", variable: 'str', combination: "Literal['single', 'and_daily']", daily_statistic: "Literal['native', 'mean', 'max', 'min']", day_definition: 'str', tail: "Literal['upper', 'lower']", comparator: "Literal['>', '>=', '<', '<=']", threshold_kind: "Literal['percentile', 'absolute']", percentile: 'float | None', absolute_threshold: 'tuple[float, str] | None', min_duration_days: 'int', max_gap_days: 'int', join_rule: "Literal['qualify_then_join', 'join_then_qualify']", missing_policy: "Literal['break', 'as_non_exceedance']", season_months: 'tuple[int, ...] | None', category_scheme: "Literal['hobday2018', 'schlegel2021'] | None", components: 'tuple[DailyComponent, ...] | None' = None) -> None
 ```
 
-The complete detection definition: phenomenon, variable meaning, tail/comparator, percentile or absolute threshold, daily clock/statistic, duration/gaps/join order, missing policy, categories and optional joint components. Profile strings label rather than auto-configure this contract. Bad combinations raise ValidationError. See the executed tutorials for complete constructors.
+The complete detection definition: phenomenon, variable meaning, tail/comparator, percentile or absolute threshold, daily clock/statistic, duration/gaps/join order, missing policy, categories and optional joint components. Profile strings label rather than auto-configure this contract. `season_months` must be `None`: select a season after detection with `EventCatalog.select_months`. Bad combinations raise ValidationError. See the executed tutorials for complete constructors.
 
 ```python
 print(definition.to_dict())
@@ -472,7 +472,7 @@ to_json(self) -> 'str'
 ### CouplingSpec
 
 ```python
-xhw.CouplingSpec(*, strategy: "Literal['event_first', 'mask_first']", phenomena: 'tuple[str, str]', spatial_rule: "Literal['same_support', 'coupling_grid', 'coastal_pairs', 'column_projection']", spatial_params: 'tuple[tuple[str, str | float], ...]', lag_window_days: 'tuple[int, int]', membership_basis: "Literal['exceedance', 'event_membership']", min_phase_days: 'int', matching: "Literal['many_to_many']") -> None
+xhw.CouplingSpec(*, strategy: "Literal['event_first', 'mask_first']", phenomena: 'tuple[str, str]', spatial_rule: "Literal['same_support', 'coupling_grid', 'coastal_pairs', 'column_projection']", spatial_params: 'tuple[tuple[str, str | float], ...]', lag_window_days: 'tuple[int, int]', membership_basis: "Literal['exceedance', 'event_membership']", min_phase_days: 'int', matching: "Literal['many_to_many']", max_separation_days: 'int | None' = None) -> None
 ```
 
 DECLARATIVE ONLY. Validates association metadata, spatial rule, lag window, membership basis and participating catalog identities. check_catalogs checks contracts; it does not compute associations, compound detections or causal attribution. Do not present schema fields as an executed capability.
@@ -480,6 +480,8 @@ DECLARATIVE ONLY. Validates association metadata, spatial rule, lag window, memb
 ```python
 print(inspect.signature(xhw.CouplingSpec))  # construction contract, not an analysis engine
 ```
+
+With `spatial_rule="column_projection"`, `spatial_params` also accepts `column_threshold` and `min_vertical_coverage`, each in (0, 1], and the horizontal grid keys `grid`, `remap` (only `"fractional_coverage"`) and `binarization_threshold` (in (0, 1]), all three or none. `max_separation_days` is `None` or an integer >= 0 and applies only to `strategy="event_first"`. Absent, these leave the `spec_id` unchanged. They are declarative: this release computes no association.
 
 Public fields: `strategy`, `phenomena`, `spatial_rule`, `spatial_params`, `lag_window_days`, `membership_basis`, `min_phase_days`, `matching`.
 
@@ -530,10 +532,10 @@ to_json(self) -> 'str'
 ### MinArea
 
 ```python
-xhw.MinArea(*, kind: "Literal['none', 'percentile', 'domain_fraction', 'absolute_km', 'absolute_km2', 'absolute_km3']", value: 'float | None' = None, floor_km2: 'float | None' = None) -> None
+xhw.MinArea(*, kind: "Literal['none', 'percentile', 'domain_fraction', 'absolute_km', 'absolute_km2', 'absolute_km3', 'cells']", value: 'float | None' = None, floor_km2: 'float | None' = None) -> None
 ```
 
-Minimum physical patch size: none, domain_fraction in percent, retrospective/frozen-calibration percentile, or absolute km/km2/km3. default() is 5% of domain, not 0.05%. percentile optional floor_km2 applies only to the supported area convention.
+Minimum physical patch size: none, domain_fraction in percent, retrospective/frozen-calibration percentile, or absolute km/km2/km3. default() is at least 4 grid cells (`cells`, independent of the domain size; 0.0.1 used 5% of the domain). percentile optional floor_km2 applies only to the supported area convention.
 
 ```python
 cut = xhw.MinArea.default()
@@ -648,7 +650,7 @@ to_json(self) -> 'str'
 ### BaselineResult
 
 ```python
-xhw.BaselineResult(_dataset: 'xr.Dataset', grid: 'GridSpec', baseline: 'BaselineSpec', definition: 'DefinitionSpec', provenance: 'Provenance') -> None
+xhw.BaselineResult(_dataset: 'xr.Dataset', grid: 'GridSpec', baseline: 'BaselineSpec', definition: 'DefinitionSpec', provenance: 'Provenance', schema_version: 'str' = '0.2') -> None
 ```
 
 Fit output. Use fit_baseline or from_dataset, not the dataclass storage constructor. dataset is a shallow immutable-data view; to_dataset serializes specs/IDs. Contains compatible grid/baseline/definition/provenance. Fixed versus dynamic layouts differ. check_invariants computes data; check_against validates association with supplied contracts/data according to its signature.
@@ -658,7 +660,7 @@ restored = xhw.BaselineResult.from_dataset(fitted.to_dataset())
 restored.check_invariants()
 ```
 
-Public fields: `grid`, `baseline`, `definition`, `provenance`.
+Public fields: `grid`, `baseline`, `definition`, `provenance`, `schema_version`.
 
 Inspection properties: `baseline_id`, `dataset`, `definition_id`, `doy_mode`.
 
@@ -674,7 +676,7 @@ to_dataset(self) -> 'xr.Dataset'
 ### XMask
 
 ```python
-xhw.XMask(_dataset: 'xr.Dataset', grid: 'GridSpec', definition: 'DefinitionSpec', baseline: 'BaselineSpec', provenance: 'Provenance') -> None
+xhw.XMask(_dataset: 'xr.Dataset', grid: 'GridSpec', definition: 'DefinitionSpec', baseline: 'BaselineSpec', provenance: 'Provenance', schema_version: 'str' = '0.2') -> None
 ```
 
 Detection evidence: separate exceedance, event_membership, joined_gap, valid and invalid_reason, plus optional filled. intensity() returns signed temperature minus reference, with difference-unit metadata. dataset uses read-only arrays; from_dataset validates structure/serialized identity; check_invariants materializes numerical checks.
@@ -685,7 +687,7 @@ intensity = mask.intensity()
 restored_mask = xhw.XMask.from_dataset(mask.to_dataset())
 ```
 
-Public fields: `grid`, `definition`, `baseline`, `provenance`.
+Public fields: `grid`, `definition`, `baseline`, `provenance`, `schema_version`.
 
 Inspection properties: `baseline_id`, `dataset`, `definition_id`.
 
@@ -693,7 +695,7 @@ Public methods (inherited serialization methods included):
 
 ```python
 check_invariants(self) -> 'None'
-from_dataset(ds: 'xr.Dataset', *, grid: 'GridSpec | None' = None, definition: 'DefinitionSpec | None' = None, baseline: 'BaselineSpec | None' = None, provenance: 'Provenance | None' = None, copy: 'bool' = False) -> 'XMask'
+from_dataset(ds: 'xr.Dataset', *, grid: 'GridSpec | None' = None, definition: 'DefinitionSpec | None' = None, baseline: 'BaselineSpec | None' = None, provenance: 'Provenance | None' = None, copy: 'bool' = False, input_end: 'str | np.datetime64 | None' = None) -> 'XMask'
 intensity(self) -> 'xr.DataArray'
 to_dataset(self) -> 'xr.Dataset'
 ```
@@ -701,19 +703,21 @@ to_dataset(self) -> 'xr.Dataset'
 ### EventCatalog
 
 ```python
-xhw.EventCatalog(_dataset: 'xr.Dataset', definition: 'DefinitionSpec', baseline: 'BaselineSpec', provenance: 'Provenance', granularity: 'str', analysis_mode: 'str', location_dims: 'tuple[str, ...]', source_mask_run_id: 'str', window_start: 'str', window_end: 'str') -> None
+xhw.EventCatalog(_dataset: 'xr.Dataset', definition: 'DefinitionSpec', baseline: 'BaselineSpec', provenance: 'Provenance', granularity: 'str', analysis_mode: 'str', location_dims: 'tuple[str, ...]', source_mask_run_id: 'str', window_start: 'str', window_end: 'str', schema_version: 'str' = '0.2') -> None
 ```
 
-Temporal per-cell or graph-derived object_tracked rows with specs, source mask identity, window and censoring. Inspect granularity and location_dims. from_dataset handles structure and invariants; check_against(mask) checks correspondence. For object_tracked graph catalogs use graph.check_catalog. The graph export can reject short qualified components; see OBJECTS.md.
+Temporal per-cell or graph-derived object_tracked rows with specs, source mask identity, window and censoring. Inspect granularity and location_dims. from_dataset handles structure and invariants; check_against(mask) checks correspondence. For object_tracked graph catalogs use graph.check_catalog; the graph export holds only the events that last the track minimum (`event_qualified`), see OBJECTS.md. `select_months(months)` (a non-empty tuple of months 1..12, sorted and unique, for example `(1, 2, 12)`) returns a season view, a Dataset and not an EventCatalog, with the qualified events that touch those calendar months, unchanged, and `n_season_days`; detection itself always uses the whole year.
 
 ```python
 catalog.check_against(mask)
 restored_catalog = xhw.EventCatalog.from_dataset(catalog.to_dataset())
 ```
 
-Public fields: `definition`, `baseline`, `provenance`, `granularity`, `analysis_mode`, `location_dims`, `source_mask_run_id`, `window_start`, `window_end`.
+Public fields: `definition`, `baseline`, `provenance`, `granularity`, `analysis_mode`, `location_dims`, `source_mask_run_id`, `window_start`, `window_end`, `schema_version`.
 
 Inspection properties: `baseline_id`, `dataset`, `definition_id`, `phenomenon`.
+
+`schema_version` (also on `XMask`, `BaselineResult`, `ObjectField` and `LineageGraph`) is the current version for a built product and the file's version for a product read with `from_dataset`, which `to_dataset` writes back. A `LineageGraph` of schema 0.1 holds no open days and no `event_qualified`; from 0.2 it holds all of them. `XMask.from_dataset(..., input_end=...)` on a 0.1 file gives a 0.2 mask.
 
 Public methods (inherited serialization methods included):
 
@@ -721,13 +725,14 @@ Public methods (inherited serialization methods included):
 check_against(self, mask: 'XMask') -> 'None'
 check_invariants(self) -> 'None'
 from_dataset(ds: 'xr.Dataset', *, mask: 'XMask | None' = None, granularity: 'str | None' = None, analysis_mode: 'str | None' = None, provenance: 'Provenance | None' = None, copy: 'bool' = False) -> 'EventCatalog'
+select_months(self, months: 'tuple[int, ...]') -> 'xr.Dataset'
 to_dataset(self) -> 'xr.Dataset'
 ```
 
 ### ObjectField
 
 ```python
-xhw.ObjectField(_dataset: 'xr.Dataset', grid: 'GridSpec', recipe: 'SpatialRecipe | None', analysis_mode: 'str', provenance: 'Provenance', definition_id: 'str', baseline_id: 'str', source_mask_run_id: 'str', origin: 'str', final_after_days: 'int', source_layer: 'str') -> None
+xhw.ObjectField(_dataset: 'xr.Dataset', grid: 'GridSpec', recipe: 'SpatialRecipe | None', analysis_mode: 'str', provenance: 'Provenance', definition_id: 'str', baseline_id: 'str', source_mask_run_id: 'str', origin: 'str', final_after_days: 'int', source_layer: 'str', schema_version: 'str' = '0.2') -> None
 ```
 
 Processed geometry, original-layer deltas, daily patch labels/table and optional tracking. Inspect has_label/has_track, recipe, analysis_mode and origin. check_against(mask) verifies provenance and original evidence. Track duration filtering can leave short patch labels with zero track IDs. to_dataset/from_dataset retain serializable configuration and identities.
@@ -737,7 +742,7 @@ objects.check_against(mask)
 restored_objects = xhw.ObjectField.from_dataset(objects.to_dataset())
 ```
 
-Public fields: `grid`, `recipe`, `analysis_mode`, `provenance`, `definition_id`, `baseline_id`, `source_mask_run_id`, `origin`, `final_after_days`, `source_layer`.
+Public fields: `grid`, `recipe`, `analysis_mode`, `provenance`, `definition_id`, `baseline_id`, `source_mask_run_id`, `origin`, `final_after_days`, `source_layer`, `schema_version`.
 
 Inspection properties: `dataset`, `has_label`, `has_track`.
 
@@ -753,10 +758,10 @@ to_dataset(self) -> 'xr.Dataset'
 ### LineageGraph
 
 ```python
-xhw.LineageGraph(_dataset: 'xr.Dataset', grid: 'GridSpec', policy: 'LinkPolicy', analysis_mode: 'str', merge_rule: 'str', provenance: 'Provenance', definition_id: 'str', baseline_id: 'str', source_objects_run_id: 'str', source_mask_run_id: 'str', final_after_days: 'int', window_start: 'str', window_end: 'str') -> None
+xhw.LineageGraph(_dataset: 'xr.Dataset', grid: 'GridSpec', policy: 'LinkPolicy', analysis_mode: 'str', merge_rule: 'str', provenance: 'Provenance', definition_id: 'str', baseline_id: 'str', source_objects_run_id: 'str', source_mask_run_id: 'str', final_after_days: 'int', window_start: 'str', window_end: 'str', schema_version: 'str' = '0.2') -> None
 ```
 
-Transitions, node types/flags, branch DAG, spacetime groups and physical metrics. members returns row indices; transitions returns Dataset; series/maps accept exactly one event/branch selector. maps requires the original ObjectField; optional field intensity survives in-memory graph inspection but field-dependent maps after serialization require attention to the listed signature. to_event_catalog declares qualified graph rows and rejects short components; do not silently requalify them. check_catalog validates a successful export.
+Transitions, node types/flags, branch DAG, spacetime groups and physical metrics. members returns row indices; transitions returns Dataset; series/maps accept exactly one event/branch selector. maps requires the original ObjectField; optional field intensity survives in-memory graph inspection but field-dependent maps after serialization require attention to the listed signature. to_event_catalog exports the qualified graph rows (`event_qualified`) and rejects a qualified event shorter than the mask minimum that the window does not cut; do not silently requalify them. check_catalog validates a successful export.
 
 ```python
 event = int(graph.dataset.event_number.values[0])
@@ -791,10 +796,10 @@ transitions(self) -> 'xr.Dataset'
 ### __version__
 
 ```python
-xhw.__version__ = '0.0.1'
+xhw.__version__ = '0.1.0'
 ```
 
-Installed distribution version, distinct from the schema versions of each serialized entity. This reference was inspected against publication 0.0.1.
+Installed distribution version, distinct from the schema versions of each serialized entity. This reference was inspected against publication 0.1.0.
 
 ```python
 print(xhw.__version__)
@@ -946,7 +951,7 @@ coordinates. Dimension transposition is allowed; reordering cells requires expli
 preparation. Coordinates are interpreted in the declared `GridSpec` system; coordinate
 attributes do not trigger unit conversion.
 
-`LineageGraph` schema `0.1` stores `object_intensity_valid_cells` and
+`LineageGraph` stores `object_intensity_valid_cells` and
 `object_intensity_valid_measure` with its optional intensity attributes. Both support
 variables are required when intensity is present and survive Dataset/NetCDF round trips.
 Missing or inconsistent support raises `SchemaError` or `InvariantError`.

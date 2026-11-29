@@ -6,7 +6,6 @@
 from pathlib import Path
 
 import numpy as np
-from _data import synthetic_inputs
 from _report import arguments, spatial_summary, temporal_summary, write_report
 from plotting import (
     connectivity_figure,
@@ -18,6 +17,7 @@ from plotting import (
     sequence_figure,
     series_figure,
 )
+from synthetic_data import synthetic_inputs
 
 import xhw
 

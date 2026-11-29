@@ -1,10 +1,11 @@
 # Copyright 2026 Daniel Camarena
 # SPDX-License-Identifier: Apache-2.0
 
-"""Small, explicit data and specification helpers shared by scripts and notebooks.
+"""Synthetic inputs of the tutorials: generated temperature fields and their contracts.
 
-No downloader runs on import. All arrays used by these tutorials are loaded eagerly.
-The registered files remain outside the distribution; source manifests ship beside us.
+Nothing is downloaded and no data file is read: every field is generated here, with a seed
+where it is random, and loaded eagerly. The contracts come from the example factories of
+`profiles.py`, with the synthetic product, resolution and reference written out.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from dataclasses import replace
 
 import numpy as np
 import xarray as xr
+from profiles import fixed_baseline, marine_definition, surface_grid
 
 import xhw
 
@@ -26,81 +28,6 @@ def add_area(ds: xr.Dataset, lat: str, lon: str, step: float) -> xr.Dataset:
     area = RADIUS_M**2 * np.deg2rad(step) * np.abs(np.sin(radians + half) - np.sin(radians - half))
     ds["cell_area"] = ((lat, lon), np.repeat(area[:, None], ds.sizes[lon], axis=1), {"units": "m2"})
     return ds
-
-
-def surface_grid(
-    *,
-    lat: str = "lat",
-    lon: str = "lon",
-    domain: str = "ocean",
-    domain_mask: str = "domain_mask",
-    product: str = "synthetic",
-    resolution: str = "1 degree",
-) -> xhw.GridSpec:
-    return xhw.GridSpec(
-        support="surface",
-        topology="structured",
-        time_dim="time",
-        spatial_dims=(lat, lon),
-        coords=xhw.CoordRoles(lat=lat, lon=lon),
-        calendar="standard",
-        frequency="1D",
-        time_axes="single",
-        periodic_x=False,
-        cell_measure=xhw.CellMeasure(kind="area", var="cell_area", units="m2"),
-        vertical=None,
-        domain=domain,
-        domain_mask=domain_mask,
-        domain_fraction=None,
-        native=xhw.NativeGrid(product=product, resolution=resolution, is_native=True),
-    )
-
-
-def marine_definition(
-    *, cold: bool = False, variable: str = "sea_surface_temperature"
-) -> xhw.DefinitionSpec:
-    return xhw.DefinitionSpec(
-        profile="schlegel2021" if cold else "hobday2016",
-        phenomenon="mcs" if cold else "mhw",
-        variable=variable,
-        combination="single",
-        daily_statistic="native",
-        day_definition="native",
-        tail="lower" if cold else "upper",
-        comparator="<" if cold else ">",
-        threshold_kind="percentile",
-        percentile=10.0 if cold else 90.0,
-        absolute_threshold=None,
-        min_duration_days=5,
-        max_gap_days=2,
-        join_rule="qualify_then_join",
-        missing_policy="as_non_exceedance",
-        season_months=None,
-        category_scheme="schlegel2021" if cold else "hobday2018",
-    )
-
-
-def fixed_baseline(
-    source: xhw.SourceRef,
-    start: str = "1991-01-01",
-    end: str = "2020-12-31",
-    *,
-    atmospheric: bool = False,
-) -> xhw.BaselineSpec:
-    return xhw.BaselineSpec(
-        method="fixed_climatology",
-        computed_on="temperature",
-        reference_period=(start, end),
-        source=source,
-        doy_window_days=15 if atmospheric else 11,
-        smoothing_window_days=None if atmospheric else 31,
-        percentile_estimator="hyndman_fan_8" if atmospheric else "hyndman_fan_7",
-        leap_day_policy="hobday_366_interp",
-        min_samples=360 if atmospheric else 264,
-        fit_mode="retrospective",
-        available_until=None,
-        in_base_correction="none",
-    )
 
 
 def synthetic_inputs():
@@ -143,7 +70,7 @@ def synthetic_inputs():
     )
     return (
         ds,
-        surface_grid(),
+        surface_grid(product="synthetic", resolution="1 degree"),
         fixed_baseline(source, "1973-01-01", "2002-12-31"),
         replace(marine_definition(), category_scheme=None),
     )

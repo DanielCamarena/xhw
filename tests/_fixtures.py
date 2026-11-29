@@ -143,6 +143,11 @@ def mask_dataset(times, dims, temp, threshold, reference, exc, mem, gap, invalid
     )
     for name in ("threshold", "reference"):
         ds[name].attrs.pop("standard_name")
+    # a mask built by hand declares the end of the data its membership was decided with, as
+    # `detect` records it: here, its own last day
+    end = str(np.datetime_as_string(np.asarray(times)[-1]))
+    for name in ("event_membership", "joined_gap"):
+        ds[name].attrs["input_end"] = end
     return ds
 
 

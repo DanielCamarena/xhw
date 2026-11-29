@@ -97,7 +97,7 @@ threshold(t) = reference(t) + percentile_of_residual(day_of_year)
 | `gam` | Penalized spline trend, 1.5 trend splines/decade, 20 seasonal splines; both penalties 0.6 | Vectorized engine in core; optional `engine="pygam"`; extrapolation end effects need review |
 | `ssa` | Window 5,479 days, 12 components, trend-period cutoff 10,958 days, 3 harmonics | Complete decomposition series; potentially expensive matrices; short histories cannot resolve all scales |
 
-These are algorithm defaults in 0.0.1, not universal optimal scientific choices.
+These are algorithm defaults in 0.1.0, not universal optimal scientific choices.
 Override via the immutable `params` tuple. Unknown method parameters raise
 `ValidationError` when fitting. Fixed climatology requires no dynamic parameter
 registry. The [API](API.md#baselinespec) and [scientific contract](SCIENTIFIC_CONTRACT.md)

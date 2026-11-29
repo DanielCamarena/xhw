@@ -13,18 +13,17 @@ apart.
 
 from __future__ import annotations
 
-import warnings
-
 import numpy as np
 import xarray as xr
 
 from . import _morph, _track
-from ._errors import NotSupportedError, ValidationError, XHWDataQualityWarning
-from ._mask import XMask
+from ._errors import NotSupportedError, ValidationError, XHWDataQualityWarning, warn
+from ._mask import UNKNOWN, XMask, check_monitoring_inputs
 from ._objects import (
     OBJECT_DIM,
     TRACK_DIM,
     ObjectField,
+    area_bounds,
     build_geometry,
     cell_weights,
     flat,
@@ -117,7 +116,7 @@ def _check_connectivity(raw, g, md, lat, lon, connectivity, kind, on_violation) 
                f"({shown}{'; ...' if len(found) > 5 else ''})")
     if on_violation == "error":
         raise ValidationError(message)
-    warnings.warn(message, XHWDataQualityWarning, stacklevel=3)
+    warn(message, XHWDataQualityWarning, stacklevel=3)
 
 
 def ingest_objects(labels: xr.DataArray, *, mask: XMask, kind: str, source: SourceRef,
@@ -162,6 +161,8 @@ def ingest_objects(labels: xr.DataArray, *, mask: XMask, kind: str, source: Sour
     require(isinstance(method, str) and method.strip() != "", "method must be a non-empty string")
     g, md = mask.grid, mask.dataset
     _supported(g)
+    if analysis_mode == "monitoring":
+        check_monitoring_inputs(mask)
     order = (g.time_dim, *g.spatial_dims)
     require(isinstance(labels, xr.DataArray) and set(labels.dims) == set(order),
             f"labels must be a DataArray with dims {order}")
@@ -213,7 +214,11 @@ def ingest_objects(labels: xr.DataArray, *, mask: XMask, kind: str, source: Sour
         summary = _track.track_summary(table, obj_track, np.zeros(table.n, bool), T, 1)
         ds["track_id"] = (order, ids.reshape(shape))
         ds["track_external_id"] = (TRACK_DIM, original[1:])
-    area_attrs = {"units": unit, "long_name": "summed cell measure of the patch"}
+    # the areas depend on this mask and on labels made elsewhere, which may have used
+    # any data (a whole-period threshold, a percentile area filter, tracking forward and back):
+    # their inputs are not dated, so these objects are never a monitoring calibration
+    area_attrs = {"units": unit, "long_name": "summed cell measure of the patch",
+                  **area_bounds(mask), "inputs_end": UNKNOWN}
     ds["label"] = (order, daily.reshape(shape))
     ds["object_time"] = (OBJECT_DIM, times[table.day])
     ds["object_label"] = (OBJECT_DIM, table.label.astype(np.int32))

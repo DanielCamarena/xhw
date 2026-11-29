@@ -90,7 +90,7 @@ def test_the_object_measure_is_the_volume_and_the_depth_is_volume_weighted():
     assert unit.dataset["object_area"].values.tolist() == [2.0]
 
 
-def test_the_default_recipe_uses_five_percent_of_the_volume_of_the_domain_and_persistence():
+def test_the_default_recipe_uses_at_least_four_cells_and_persistence():
     exc = np.zeros(SHAPE, bool)
     exc[0:3, 0:3, 0:3, 0:3] = True          # 27 cells for 3 days
     exc[0:2, 0, 5, 5] = True                # one cell, two days: too small and too short

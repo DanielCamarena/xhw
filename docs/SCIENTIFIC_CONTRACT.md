@@ -5,7 +5,8 @@
 Inputs are xarray datasets with explicit variable names, temperature units, calendar,
 daily clock, grid topology, domain mask and physical cell measures. Detection operates
 on the supplied native analysis grid. Days must be ordered, unique and regularly
-spaced; missing observations and missing timestamps have different meanings.
+spaced, at a time of day in whole seconds; missing observations and missing timestamps have different meanings. A non-finite value
+(NaN, `+inf` or `-inf`) is a missing observation; a valid day always has a finite temperature.
 Supported calendars are `standard`, `gregorian` and `proleptic_gregorian`, represented
 by `datetime64`, for dates on or after 1582-10-15. Temperature aliases cover Celsius
 and Kelvin; users must maintain consistent units across components and thresholds.
@@ -15,7 +16,12 @@ The public API is `xhw.__all__`. Specs are immutable metadata contracts. Their
 version. Designated optional fields are omitted from the identity payload when they hold
 their default values, including in nested Specs. Package and entity-schema versions are
 independent. Serialized products store complete Specs, units, flags and provenance.
-Readers recalculate identifiers and reject incompatible schema majors.
+Readers recalculate identifiers and reject incompatible schema majors. A schema minor
+rises only when a file may hold something the previous release does not know, and a
+product read from a file keeps its schema version when written again. A
+baseline serves only the locations it was fitted on: `detect` compares the spatial
+coordinates shared by baseline and data (absolute tolerance 1e-6 for numbers) and matches
+by position a coordinate that either side lacks.
 
 `CouplingSpec` validates declarative metadata and catalog identities; it does not
 compute associations. Presence of metadata fields alone is not an executed analysis.
@@ -35,7 +41,11 @@ to its declared limit are interpolated, and filled days are flagged. A series
 exceeding the declared filled fraction is invalid. Baseline estimation and detection
 record their preprocessing separately. `missing_policy="break"` breaks a run;
 `"as_non_exceedance"` can include a missing day as a joined gap between qualified
-runs. Such a day remains invalid and is excluded from intensity averages.
+runs. Such a day remains invalid and is excluded from intensity averages. Inside a joined
+gap the whole gap belongs to the event, but only its days without exceedance are
+`joined_gap`. Detection always uses the whole year: a season is a selection of detected
+events (`EventCatalog.select_months`), which keeps every event that touches the months
+unchanged, never a detection parameter (`season_months` must be `None`).
 
 `XMask` preserves `exceedance`, `event_membership`, `valid`, `joined_gap`,
 `invalid_reason` and, when present, `filled`. Invalid-reason bits distinguish outside
@@ -98,10 +108,11 @@ variances and an explicit trend timescale; it does not estimate an arbitrary new
 `event_membership`, restricted to valid cells. It preserves the original XMask and
 records `processed_mask`, `added` and `removed`. Operations do not commute.
 The default is `exceedance → segment → persist`, face-connected daily patches,
-minimum size 5% of the declared physical domain and the detector's persistence rule.
-The 5% is a configurable choice, not a measured property. Large domains can lose
-nearly all patches; a warning reports removal above 90%. Use an explicit MinArea
-appropriate to the question.
+minimum size 4 grid cells and the detector's persistence rule. The 4 cells are a
+configurable choice, not a measured property: the cut depends on the resolution, not on
+the size of the domain (0.0.1 used 5% of the domain, which removed nearly all patches of
+large domains). A warning reports removal above 90%. Use an explicit MinArea appropriate
+to the question.
 
 Structured lines `(x)`, surfaces `(y,x)` and volumes `(z,y,x)` are supported, including
 curvilinear horizontal coordinates and static sigma geometry. Measures are length,
@@ -117,13 +128,22 @@ measure, source fraction, target fraction, intersection-over-union and overlap
 relative to the smaller object. The default uses the smaller-object denominator
 with inclusive `>=`; zero threshold still needs positive shared cells. Gap links
 choose a single candidate under declared overlap and tie rules. A monitoring area
-percentile requires a separate frozen calibration sample.
+percentile requires a separate frozen calibration: an ObjectField built by xHW that ends
+before the window and whose areas record dated input bounds.
 
 Retrospective track IDs identify connected components. Monitoring assigns IDs
 forward without rewriting earlier IDs and records parents and merges; identities
 can fragment at splits and merges. Repeated calls are complete-window analyses,
 not persistent incremental state. Edge and window censoring is explicit; unqualified
-border candidates are included only in monitoring catalogs.
+border candidates are included only in monitoring catalogs. In monitoring, xHW checks the
+inputs it computed: at the window start, a causal or fixed baseline available before it (the
+declared limit plus one day) and an object calibration built by xHW with dated bounds; at
+the window end, a mask that records the end of the data it was detected with (`input_end`)
+and whose end was not cut after detection, and days filled by `interpolate_gaps` with no
+later data. `build_lineage` relies on the monitoring mode recorded in the objects. Days
+filled elsewhere, ingested labels and external intensity fields cannot be dated by xHW and
+remain the user's responsibility. A mask selected to a window after detection keeps the record of the data
+`detect` read, and a run cut at the window edge is an event censored at that edge.
 
 `build_lineage` uses daily patches as nodes, stores positive-overlap edges and the
 chosen gap bridges, and records which edges satisfy LinkPolicy. Splits terminate a
@@ -131,7 +151,19 @@ parent branch and create child branches; merges terminate parents and create one
 branch. Dominance annotates inheritance without deleting secondary parents.
 Spacetime events are weakly connected components in retrospective mode. Monitoring
 unions create a new event by default (`new_event`) or retain one (`survivor`), with
-`merged_into` and provisional metrics. `partition_merges` optionally returns a new
+`merged_into` and provisional metrics. An event is censored on one side when it touches
+that edge of the window or when days without data next to that end could hide its
+continuation: from the day after the end (or before the start), a day is open if a cell of
+the event's footprint on the end day is not `valid` (in monitoring, with the objects of the
+events it absorbed through `merged_into`), and the walk continues until more than
+`max_gap_days` consecutive days are not open or the data end; `event_open_days_left/right`
+hold the distance to the farthest open day reached (0: none reached; the censoring flags
+also report the window edges). The free ends of the branches
+(no parent or no child branch) follow the same rule, and an end fixed by a split or a merge
+stays known. `event_qualified` marks the events that last the minimum duration of the
+track step (1 day without one): the tracked catalog exports only those, and the graph
+keeps every event. When tracking and graph are both retrospective and use the track step's
+link policy, they are the tracks that keep an ID. `partition_merges` optionally returns a new
 ObjectField assigning merged cells to nearby parents; it preserves the input.
 
 Metrics distinguish calendar duration, occupied days, bridged days, instantaneous
@@ -144,8 +176,8 @@ An optional intensity field must preserve the object's time and physical cell
 coordinates; dimension transposition is allowed, implicit cell reordering is not.
 Only finite observations enter intensity denominators. A day with missing field
 can still be occupied; it contributes to frequency but not an intensity average.
-All-missing intensity is NaN, including cumulative intensity. LineageGraph schema
-0.1 stores valid count and measure per node so these reductions survive serialization.
+All-missing intensity is NaN, including cumulative intensity. LineageGraph stores valid
+count and measure per node so these reductions survive serialization.
 See [intensity and observation support](METRICS.md#intensity-and-observation-support).
 Maximum is algebraic maximum of the supplied field; positive cold severity must
 be supplied and labelled explicitly.
@@ -154,7 +186,9 @@ be supplied and labelled explicitly.
 
 Container construction is structural and lazy where possible; explicit invariant
 checks evaluate values. Baseline fitting requires a whole time series per spatial
-chunk and does not silently rechunk it. Detection uses bounded temporal halos.
+chunk and does not silently rechunk it. Detection uses bounded temporal halos; a time
+axis shorter than the halo is processed as one block, with the same result as without
+Dask.
 Catalog construction, object processing and lineage tables are eager: budget dense
 time-space masks, labels and tabular storage before processing large domains.
 SSA limits spectral batches but still has method-specific temporary arrays. Dynamic

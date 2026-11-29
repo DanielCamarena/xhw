@@ -20,7 +20,7 @@ sys.path.insert(0, str(EXAMPLES))
 
 @pytest.fixture(scope="module")
 def tutorial():
-    from _data import synthetic_inputs
+    from synthetic_data import synthetic_inputs
 
     raw, grid, baseline, definition = synthetic_inputs()
     prepared = xhw.interpolate_gaps(
@@ -85,7 +85,7 @@ def test_irregular_frequency_and_incompatible_units(tutorial):
     raw, grid, _ = tutorial
     with pytest.raises(xhw.ValidationError, match="regular|daily|frequency|1D"):
         grid.check(raw.isel(time=[0, 1, 3]))
-    from _data import synthetic_inputs
+    from synthetic_data import synthetic_inputs
 
     _, _, baseline, definition = synthetic_inputs()
     incompatible = raw.copy(deep=True)

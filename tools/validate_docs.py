@@ -25,7 +25,7 @@ def anchors(path):
 def main():
     root = Path(__file__).resolve().parents[1]
     failures, count = [], 0
-    for p in [root/"README.md", *sorted((root/"docs").rglob("*.md")),
+    for p in [root/"README.md", root/"examples"/"README.md", *sorted((root/"docs").rglob("*.md")),
               *sorted((root/"examples").glob("*.ipynb"))]:
         text = p.read_text(encoding="utf8")
         if p.suffix == ".ipynb":

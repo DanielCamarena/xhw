@@ -14,13 +14,18 @@ Reads versioned outputs (neither tool is needed here): ``reference/objects/label
   the field it tracked (``ID_field > 0``): ``xhw.partition_merges`` (8 neighbours, periodic x,
   the same threshold on the parts of the previous day) is compared merge by merge. A marEx
   merge is a patch whose cells carry two or more marEx ids (each part keeps the id of its
-  parent). Equivalent on ``blobs4`` (same merges, same parents, 479 of 486 cells grouped
-  alike). On the other masks every marEx merge is also an xHW merge (same day, same cells),
-  but xHW finds more merges or more parents in some of them. **Deviation, documented, cause
-  not found**: the area of the parents (the part, not the whole patch it came from) was tested
-  as an explanation and agrees worse; marEx consolidates its ids while it partitions (declared
-  numerical rules), which can change which parts of the previous day are parents. Measured
-  numbers are pinned so that changes show.
+  parent). On ``blobs4``, the six merging patches (day, patch) and their number of parts
+  agree; the identity of the parents is not compared between tools. Partitions agree on 479
+  of 486 cells in merging patches (about 98.6%): count each marEx id in its most frequent xHW
+  part. Event counts differ: 20 for marEx versus 19 for xHW. On the other masks every marEx
+  merge is also an xHW merge (same day, same cells), but xHW finds more merges or more
+  parents in some of them. **Deviation, documented, cause found**: before the parents of day
+  t are searched, marEx's ``consolidate_object_ids`` gives one id to the objects of day t-1
+  linked to the same object of day t-2, genuine splits included, so a patch touching both
+  counts one parent; with it (and marEx's re-check after partitioning, one merge in blobs2) a
+  re-implementation of marEx's loop gives exactly its ledger and its event counts, and
+  without it exactly the merges of xHW. The 7 cells of blobs4 come from the tie rule of the
+  nearest parent. Measured numbers are pinned so that changes show.
 - The marEx labels read back with `ingest_objects` keep marEx's ids as the backend ids of the
   nodes of the lineage.
 """
@@ -128,7 +133,8 @@ def test_merges_against_marex(marex, name):
     n_events = int(graph.dataset.sizes["spacetime_event"])
     n_marex = int(np.unique(ids[ids > 0]).size)
     assert (len(found_m), len(found_x), differ, n_marex, n_events) == MAREX[name]
-    if name == "blobs4":                          # equivalent merges and partition
+    # blobs4: same merging patches and part counts; only partial partition agreement.
+    if name == "blobs4":
         assert found_m == found_x
         alike = total = 0
         for (t, patch) in found_m:

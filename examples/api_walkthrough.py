@@ -12,7 +12,7 @@ from __future__ import annotations
 import warnings
 from dataclasses import replace
 
-from _data import synthetic_inputs
+from synthetic_data import synthetic_inputs
 
 import xhw
 

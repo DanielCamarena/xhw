@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / "examples"))
 
 @pytest.fixture(scope="module")
 def inputs():
-    from _data import synthetic_peru_inputs
+    from synthetic_data import synthetic_peru_inputs
 
     return synthetic_peru_inputs()
 
@@ -31,7 +31,7 @@ def digest(ds) -> str:
 
 
 def test_same_seed_same_field_other_seed_other_field(inputs):
-    from _data import synthetic_peru
+    from synthetic_data import synthetic_peru
 
     ds = inputs[0]
     assert digest(synthetic_peru(7)) == digest(ds)

@@ -1,0 +1,28 @@
+{
+ "written_by": "xhw 0.0.1 (release commit aa44a807ecc512e1f545b57f4e45462bdfd111a0)",
+ "tools": {
+  "python": "3.12.10",
+  "numpy": "2.5.5",
+  "xarray": "2026.9.0"
+ },
+ "lineage": {
+  "schema_version": "0.1",
+  "events": 3,
+  "branches": 5,
+  "event_left_censored": [
+   true,
+   false,
+   false
+  ],
+  "event_right_censored": [
+   false,
+   false,
+   true
+  ],
+  "event_duration_days": [
+   6,
+   3,
+   2
+  ]
+ }
+}
