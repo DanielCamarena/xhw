@@ -4,6 +4,33 @@ All notable changes to xHW are listed here. Versions follow
 [semantic versioning](https://semver.org/) for 0.x: a change of the minor number may break
 existing code, so read the entries before upgrading.
 
+## 0.1.1
+
+Corrections of 0.1.0; no change of API or schema versions. Files written by 0.1.0 read the same.
+
+### Fixes
+
+- **Objects on grids that declare a domain fraction.** `build_objects` and `ingest_objects` failed
+  with `domain fraction ... not found` when the grid declared `domain_fraction` (for example the
+  land fraction of an atmospheric grid): the object dataset did not keep that variable. It now
+  does, and the labels and tracks are those of the same mask without the fraction. The failure
+  existed since 0.0.1.
+- **Grid variables named like object variables.** A static variable of the grid (domain mask,
+  cell measure, domain fraction, layer thickness) named like a variable or a dimension that the
+  `ObjectField` being built writes (for example `label`, `object`, or `track_id` when tracking)
+  was overwritten or clashed. `build_objects` and `ingest_objects` now refuse it and name the
+  variable to rename; names the route does not write (for example `track_start` without
+  tracking) are kept as before.
+- **Graphs of 0.0.1 on a daily axis with a fraction of a second.** 0.0.1 accepted such an axis
+  and wrote the window to the second; reading those graphs (schema 0.1) passed, but
+  `check_invariants` compared their window edges at nanoseconds and failed. Reading and
+  `check_invariants` now compare at the precision of the window for schema 0.1; graphs of
+  schema 0.2 keep the exact comparison. Their tracked catalog still cannot be exported: since
+  0.1.0 a mask on such an axis is refused, so rebuild the mask from the data with its time
+  rounded to the second.
+- **Whole-seconds error message.** The remedy it suggests uses the name of the grid's time
+  dimension, so it runs as written whatever that name is.
+
 ## 0.1.0
 
 This release keeps the scope of 0.0.1: contracts, temporal detection (marine and atmospheric),

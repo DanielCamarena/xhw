@@ -130,7 +130,8 @@ def test_feb29_is_a_real_day():
 def test_fit_then_detect_with_the_profile():
     rng = np.random.default_rng(5)
     ds = yearly(6, lambda t: 0.0)
-    ds["tx"] = ds["tx"] + 28 + rng.normal(0, 2, ds.sizes["time"])
+    # assign_attrs: before xarray 2023.12 arithmetic drops the units
+    ds["tx"] = (ds["tx"] + 28 + rng.normal(0, 2, ds.sizes["time"])).assign_attrs(ds["tx"].attrs)
     base = ahw_baseline(reference_period=("2000-01-01", "2005-12-31"), min_samples=60)
     definition = perkins2013(variable="tx")
     result = xhw.fit_baseline(ds, variable="tx", grid=LAND, baseline=base, definition=definition)

@@ -1,11 +1,11 @@
 {
   "case": "synthetic_peru",
-  "executed_utc": "2026-11-29T19:33:08.936037+00:00",
+  "executed_utc": "2026-12-02T23:32:54.759986+00:00",
   "review_status": "executed; synthetic reconstruction, an illustration and not a climate result",
   "platform": "Windows",
   "python": "3.12.10",
   "versions": {
-    "xhw": "0.1.0",
+    "xhw": "0.1.1",
     "numpy": "2.5.5",
     "xarray": "2026.9.0",
     "scipy": "1.16.3",
@@ -25,17 +25,17 @@
       "_errors.py": "c26183a431d5904b417ba4fcff9d098549405e4952d97ddd293fa2e02b86b6a0",
       "_events.py": "3da8ddeb5773973791564bbbb71f62ca23c68ec5a04d793616b9da50c123fc2f",
       "_gam.py": "83ba55e53ed77272730e4706330149f6188d343e5b26a970d4f1e6667e551575",
-      "_ingest.py": "48988dc58b2a96ef0753c81bf8427d3ab9fd131b20ae3e0dfba0a06e411cf748",
-      "_lineage.py": "b989170dbf213ecfdc2317d5fb9a637803b86bcadfb67c47ec7af8669c37d52b",
+      "_ingest.py": "e4f8203afa6208b4d907a4d8910d7b62d30416b7c7c4174045c22bb7de2e4b94",
+      "_lineage.py": "000a8975f1b5e411099f1f60994e59893a2c1adddf499229b95345e0fc69be77",
       "_lineage_metrics.py": "82a39539f27f10ac0b176d643387fe333b86777aaed4913e4b3980d020bc704b",
       "_mask.py": "b2636b6043d0c45d3912e4e164f86fcabf38a846b935e83c72bf724de407162b",
       "_morph.py": "4d7e2734ae3f45f4bc075fd67b59f5447d3e49c2c9ca1dddbb090d3f360597ff",
-      "_objects.py": "48de4d46f8cf51f17739e02d629f8ea2ad977732ff668fe7dc3549756c0afb04",
+      "_objects.py": "53218761e50a1a0fdc8a73508e4e90d938189abca470cddd750ec7a701f810ea",
       "_partition.py": "05d7f3e806faab53e46fd271afb0f52842d8e87814fe4a21c538fccb047a3cb6",
       "_rates.py": "7ecf2e4b90b64e5473f5cc55326d97da1f984375a24ae7e478ef74993e3db06d",
       "_recipe.py": "b49cad58286e2d5b1bdb25988c62b5cae3cf00f532495f53996c02868c7455c1",
       "_schema.py": "890afadc9ee7f6ce9cd36222d166a2c6f2639e78a65fc35838cbf3fb867589f6",
-      "_specs.py": "fbf3184e0d9abe24c1b540536d6195eb65a93e4fd53cbcad41cbf0c86a8d8bbb",
+      "_specs.py": "4f3154580a9f33a6db3d0c76a6180a0eb314a7c0ef28e5ac3f759de144b79447",
       "_ssa.py": "d9ce7a4e1aedb5ed8fd40bba50a8201383d13b0156d7d8654f395aa99b0e9f04",
       "_stl.py": "35ddb4a1c6ae700e6b949e472f862742a4ad2de3ea7fea36535833bb14027fe1",
       "_track.py": "ba399c76559ae977db43db906d573e0fe4e9e4971e2178ab07ee6bdba88b56d7"
@@ -53,7 +53,7 @@
       "synthetic_data.py": "f6f3a5054a9acf3105a69e59ab47c40497a76b8784b27c36c5b7ad06a7cdce77",
       "synthetic_peru.py": "9278463bd873c6942c0f60a2eda76c387df87a35dac5e41658d7d8f2e9690bbe"
     },
-    "example_base_revision": "f9d2adcdab7cccd13506ac3ada5b130581b039de",
+    "example_base_revision": "52c68f7554c14933e9353c0db0a15559f709a0f4",
     "example_worktree_dirty": true
   },
   "source": {

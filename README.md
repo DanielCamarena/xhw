@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/DanielCamarena/xhw/blob/main/LICENSE)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
-![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-informational.svg)
+![Version 0.1.1](https://img.shields.io/badge/version-0.1.1-informational.svg)
 
 **Detect marine heatwaves (MHW), marine cold spells (MCS) and atmospheric heatwaves
 (AHW) on the grid you already have, then follow them as connected objects that split
@@ -55,7 +55,7 @@ Python 3.11 or newer. From a source checkout:
 python -m venv .venv
 source .venv/bin/activate          # Windows PowerShell: .venv\Scripts\Activate.ps1
 python -m pip install .
-python examples/quickstart.py      # prints "xHW 0.1.0: known 10-day synthetic event detected"
+python examples/quickstart.py      # prints "xHW 0.1.1: known 10-day synthetic event detected"
 ```
 
 | Extra | Adds | Needed for |

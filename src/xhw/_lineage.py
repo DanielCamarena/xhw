@@ -41,6 +41,7 @@ measure of the grid.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Literal
 
 import numpy as np
@@ -596,10 +597,12 @@ class LineageGraph:
 
         ds = self._dataset
         start, end = ds["event_start"].values, ds["event_end"].values
-        w0, w1 = np.datetime64(self.window_start, "ns"), np.datetime64(self.window_end, "ns")
-        reason = ((start == w0) * WINDOW_START + (end == w1) * WINDOW_END).astype(np.uint8)
+        exact = self._has_open_days               # schema 0.1: the precision of 0.0.1
+        at_start = _at_window_edge(start, self.window_start, exact=exact)
+        at_end = _at_window_edge(end, self.window_end, exact=exact)
+        reason = (at_start * WINDOW_START + at_end * WINDOW_END).astype(np.uint8)
         if not self._has_open_days:
-            return start == w0, end == w1, reason
+            return at_start, at_end, reason
         open_left = np.asarray(ds["event_open_days_left"].values) > 0
         open_right = np.asarray(ds["event_open_days_right"].values) > 0
         reason |= np.where(open_left | open_right, MISSING_DATA, 0).astype(np.uint8)
@@ -803,9 +806,11 @@ class LineageGraph:
             check(e_end + o_right * day <= w1, "open days after the window end")
         else:
             o_left = o_right = np.zeros(k, np.int64)
-        check(v["event_left_censored"] == ((e_start == w0) | (o_left > 0)),
+        at_w0 = partial(_at_window_edge, bound=self.window_start, exact=self._has_open_days)
+        at_w1 = partial(_at_window_edge, bound=self.window_end, exact=self._has_open_days)
+        check(v["event_left_censored"] == (at_w0(e_start) | (o_left > 0)),
               "event_left_censored != window start or open days")
-        check(v["event_right_censored"] == ((e_end == w1) | (o_right > 0)),
+        check(v["event_right_censored"] == (at_w1(e_end) | (o_right > 0)),
               "event_right_censored != window end or open days")
         nb = v["branch_number"].size
         check(v["branch_number"] == np.arange(1, nb + 1), "branch_number is not 1..n in order")
@@ -823,9 +828,9 @@ class LineageGraph:
             check(~has_child | (br == 0), "open days at a branch end fixed by a split/merge")
             check(b_start - bl * day >= w0, "branch open days before the window start")
             check(b_end + br * day <= w1, "branch open days after the window end")
-            check(v["branch_left_censored"] == ((b_start == w0) | (bl > 0)),
+            check(v["branch_left_censored"] == (at_w0(b_start) | (bl > 0)),
                   "branch_left_censored != window start or open days")
-            check(v["branch_right_censored"] == ((b_end == w1) | (br > 0)),
+            check(v["branch_right_censored"] == (at_w1(b_end) | (br > 0)),
                   "branch_right_censored != window end or open days")
             minimum = int(self._dataset["event_qualified"].attrs["min_duration_days"])
             check(v["event_qualified"] == (v["event_duration_days"] >= minimum),
@@ -886,17 +891,26 @@ def _open_days_as_integers(ds: xr.Dataset) -> xr.Dataset:
                              {"units": "days", **ds[name].attrs}) for name in decoded})
 
 
+def _at_window_edge(times, bound: str, *, exact: bool = True) -> np.ndarray:
+    """Whether each of `times` is the window edge `bound`. Exact by default; with
+    ``exact=False`` it compares at the precision the edge was written with (to the second),
+    for graphs of schema 0.1 only: xHW 0.0.1 accepted a daily axis with a fraction of a second
+    and marked the window censoring by position; since 0.1.0 a daily axis holds whole
+    seconds."""
+    if exact:
+        return np.asarray(times) == np.datetime64(bound, "ns")
+    edge = np.datetime64(bound)
+    return np.asarray(times).astype(edge.dtype) == edge
+
+
 def _check_window_censoring(ds: xr.Dataset, window_start: str, window_end: str) -> None:
     """A graph without open days (schema 0.1) is censored by the window only: the flags of its
     events and branches must say exactly that, or its catalog would contradict them."""
-    # the window is written to the second and the flags were marked by position: compare at
-    # the precision of the window, or a daily axis with a fraction of a second would fail
-    bounds = (("left", "start", np.datetime64(window_start)),
-              ("right", "end", np.datetime64(window_end)))
+    bounds = (("left", "start", window_start), ("right", "end", window_end))
     for kind in ("event", "branch"):
         for side, edge, bound in bounds:
             flags = np.asarray(ds[f"{kind}_{side}_censored"].values, bool)
-            edges = np.asarray(ds[f"{kind}_{edge}"].values).astype(bound.dtype) == bound
+            edges = _at_window_edge(ds[f"{kind}_{edge}"].values, bound, exact=False)
             require(np.array_equal(flags, edges),
                     f"{kind}_{side}_censored of a LineageGraph without open days must mark "
                     "the window edge only", SchemaError)

@@ -377,7 +377,8 @@ class GridSpec(SpecBase):
         if values.size and values[0] != values[0].astype("datetime64[s]"):
             raise ValidationError(
                 f"time {values[0]} has a fraction of a second; a daily axis needs whole seconds"
-                ": round it first, e.g. ds.assign_coords(time=ds.time.dt.floor('s'))"
+                f": round it first, e.g. ds.assign_coords({{{self.time_dim!r}: "
+                f"ds[{self.time_dim!r}].dt.floor('s')}})"
             )
 
     def _check_static(self, ds: xr.Dataset, name: str, what: str) -> None:

@@ -28,7 +28,7 @@ which scientific choices affect the result, and how to reproduce it?**
 | Run a real-data case or download a source | [xhw-benchmark](https://github.com/DanielCamarena/xhw-benchmark) |
 | Check what was validated and how | [Validation](VALIDATION.md), [capabilities](CAPABILITIES.md) |
 
-All public guides describe the publication installation, version **0.1.0**.
+All public guides describe the publication installation, version **0.1.1**.
 Examples use its public API and their local helper files; no development checkout
 or private benchmark package is required. Notebook outputs are saved so the
 examples can be read on GitHub without the original data files.

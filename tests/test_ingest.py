@@ -226,3 +226,54 @@ def test_for_tracks_the_check_is_that_neighbouring_cells_share_their_identity():
     xhw.ingest_objects(as_labels(mask, diagonal), connectivity=xhw.Footprint.connected(1), **kw)
     with pytest.raises(xhw.ValidationError, match="pairs of identities touch"):
         xhw.ingest_objects(as_labels(mask, diagonal), connectivity=xhw.Footprint.connected(2), **kw)
+
+
+def test_ingested_objects_keep_the_domain_fraction_their_grid_declares():
+    """external labels on a mask whose grid declares a domain fraction keep that variable."""
+    from _fixtures import f5_surface
+
+    mask = f5_surface().mask
+    labels = np.zeros((mask.dataset.sizes["time"], 7, 7), int)
+    labels[0:5, 3, 3] = 1
+    obj = xhw.ingest_objects(as_labels(mask, labels), mask=mask, kind="patches", source=SOURCE,
+                             method="fraction-check")
+    obj.check_invariants()
+    obj.check_against(mask)
+    assert "domain_fraction" in obj.dataset.data_vars
+
+
+def test_ingest_refuses_a_grid_variable_named_like_an_object_variable():
+    import dataclasses
+
+    from _fixtures import f5_surface
+
+    mask = f5_surface().mask
+    grid = dataclasses.replace(mask.grid, domain_fraction="label")
+    clash = xhw.XMask.from_dataset(mask.dataset.rename({"domain_fraction": "label"}), grid=grid,
+                                   definition=mask.definition, baseline=mask.baseline,
+                                   provenance=mask.provenance)
+    labels = np.zeros((clash.dataset.sizes["time"], 7, 7), int)
+    labels[0:5, 3, 3] = 1
+    with pytest.raises(xhw.ValidationError, match=r"\['label'\] clash with the names"):
+        xhw.ingest_objects(as_labels(clash, labels), mask=clash, kind="patches", source=SOURCE,
+                           method="clash-check")
+
+
+def test_ingest_refuses_only_the_names_it_writes():
+    """patches keep a static variable called like a track variable; tracks refuse it; the name
+    of the object dimension is refused for both."""
+    from test_objects import _f5_with_static
+
+    mask = _f5_with_static("cell_area", "track_start")
+    labels = np.zeros((mask.dataset.sizes["time"], 7, 7), int)
+    labels[0:5, 3, 3] = 1
+    obj = xhw.ingest_objects(as_labels(mask, labels), mask=mask, kind="patches", source=SOURCE,
+                             method="names-check")
+    obj.check_invariants()
+    with pytest.raises(xhw.ValidationError, match=r"\['track_start'\] clash with the names"):
+        xhw.ingest_objects(as_labels(mask, labels), mask=mask, kind="tracks", source=SOURCE,
+                           method="names-check")
+    other = _f5_with_static("domain_fraction", "object")
+    with pytest.raises(xhw.ValidationError, match=r"\['object'\] clash with the names"):
+        xhw.ingest_objects(as_labels(other, labels), mask=other, kind="patches", source=SOURCE,
+                           method="names-check")

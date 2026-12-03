@@ -349,7 +349,7 @@ def test_in_base_rates_rejects_other_data():
     result = xhw.fit_baseline(ds, variable="sst", grid=grid(domain="land"),
                               baseline=three_years(), definition=definition)
     other = ds.copy()
-    other["sst"] = ds["sst"] + 1
+    other["sst"] = (ds["sst"] + 1).assign_attrs(ds["sst"].attrs)   # older xarray drops units
     with pytest.raises(xhw.ValidationError, match="not fitted on these data"):
         xhw.in_base_rates(other, variable="sst", grid=grid(domain="land"),
                           baseline_result=result)

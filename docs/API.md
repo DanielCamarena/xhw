@@ -2,7 +2,7 @@
 
 [Index](README.md) · [Processing guide](PIPELINE.md) · [Examples](TUTORIALS.md)
 
-This reference covers all **44** exports in `xhw.__all__`, inspected against the installed publication **0.1.0**. Signatures below are real signatures, including defaults and keyword-only arguments. Private storage constructors are shown for completeness; create scientific products using factories or `from_dataset`.
+This reference covers all **44** exports in `xhw.__all__`, inspected against the installed publication **0.1.1**. Signatures below are real signatures, including defaults and keyword-only arguments. Private storage constructors are shown for completeness; create scientific products using factories or `from_dataset`.
 
 ## Shared conventions
 
@@ -796,10 +796,10 @@ transitions(self) -> 'xr.Dataset'
 ### __version__
 
 ```python
-xhw.__version__ = '0.1.0'
+xhw.__version__ = '0.1.1'
 ```
 
-Installed distribution version, distinct from the schema versions of each serialized entity. This reference was inspected against publication 0.1.0.
+Installed distribution version, distinct from the schema versions of each serialized entity. This reference was inspected against publication 0.1.1.
 
 ```python
 print(xhw.__version__)

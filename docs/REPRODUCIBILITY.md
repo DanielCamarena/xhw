@@ -21,7 +21,7 @@ python examples/synthetic_peru.py --output-dir results/synthetic_peru
 python examples/api_walkthrough.py
 ```
 
-To install a built wheel, use `python -m pip install dist/xhw-0.1.0-py3-none-any.whl`.
+To install a built wheel, use `python -m pip install dist/xhw-0.1.1-py3-none-any.whl`.
 Commands work in PowerShell and POSIX shells; quote paths containing spaces.
 Each tutorial writes figures and a `report.json` with its parameters, source,
 software versions, code fingerprints and review status. Execution metadata belongs
@@ -62,7 +62,7 @@ Build outside a synchronised folder when possible:
 ```bash
 python -m build
 python tools/audit_package.py --dist-dir dist
-python -m twine check dist/xhw-0.1.0-py3-none-any.whl dist/xhw-0.1.0.tar.gz
+python -m twine check dist/xhw-0.1.1-py3-none-any.whl dist/xhw-0.1.1.tar.gz
 ```
 
 The sdist includes documentation, figures, scripts, notebooks and optional example

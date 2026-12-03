@@ -22,7 +22,7 @@ python -m pip install -r examples/requirements-interactive.txt
 | Synthetic | [synthetic.ipynb](../examples/synthetic.ipynb) | [synthetic.py](../examples/synthetic.py) | Masks, geometry, IDs, splits/merges and metrics with manual expectations |
 | Synthetic Peru | [synthetic_peru.ipynb](../examples/synthetic_peru.ipynb) | [synthetic_peru.py](../examples/synthetic_peru.py) | MHW/MCS, fixed versus detrended baselines, temporal and spatial events on a realistic-sized field |
 
-The results below come from these executions on publication 0.1.0. Exact run records include
+The results below come from these executions on publication 0.1.1. Exact run records include
 specs, checksum, versions and review state; see [reproducibility](REPRODUCIBILITY.md). The core's
 `check_invariants`, `check_against` and applicable graph/catalog checks run in both formats.
 Plotting is done with xarray/Matplotlib; xHW has no native plotting API.

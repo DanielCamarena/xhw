@@ -427,3 +427,108 @@ def test_monitoring_needs_a_baseline_available_before_the_window():
         "1995-01-01", "2005-12-31")))
     with pytest.raises(xhw.ValidationError, match="available before"):
         xhw.build_objects(inside, analysis_mode="monitoring")
+
+
+def test_objects_keep_the_domain_fraction_their_grid_declares():
+    """A mask whose grid declares a domain fraction (for example the land fraction of ERA5
+    over land) gives objects with the same grid: they keep that variable, so they pass the same
+    grid check, and the labels are those of the same mask without the fraction."""
+    import dataclasses
+
+    from _fixtures import f5_surface
+
+    mask = f5_surface().mask
+    assert mask.grid.domain_fraction == "domain_fraction"
+    steps = recipe(seg(), xhw.RecipeStep.track(min_overlap=0.0, max_gap_days=0,
+                                               min_duration_days=1))
+    obj = xhw.build_objects(mask, recipe=steps)
+    obj.check_invariants()
+    obj.check_against(mask)
+    assert "domain_fraction" in obj.dataset.data_vars
+    xr.testing.assert_equal(obj.dataset["domain_fraction"], mask.dataset["domain_fraction"])
+    back = xhw.ObjectField.from_dataset(obj.to_dataset())
+    back.check_invariants()
+
+    plain_grid = dataclasses.replace(mask.grid, domain_fraction=None)
+    plain = xhw.XMask.from_dataset(mask.dataset.drop_vars("domain_fraction"), grid=plain_grid,
+                                   definition=mask.definition, baseline=mask.baseline,
+                                   provenance=mask.provenance)
+    same = xhw.build_objects(plain, recipe=steps)
+    for name in ("label", "track_id"):
+        assert obj.dataset[name].values.tolist() == same.dataset[name].values.tolist()
+
+    graph = xhw.build_lineage(obj)
+    graph.check_invariants()
+    parts = xhw.partition_merges(obj, mask)
+    parts.check_invariants()
+
+
+def test_a_grid_variable_named_like_an_object_variable_is_refused():
+    """a static grid variable called like a variable the ObjectField writes would be overwritten:
+    it is refused with the name to change."""
+    import dataclasses
+
+    from _fixtures import f5_surface
+
+    mask = f5_surface().mask
+    grid = dataclasses.replace(mask.grid, domain_fraction="label")
+    clash = xhw.XMask.from_dataset(mask.dataset.rename({"domain_fraction": "label"}), grid=grid,
+                                   definition=mask.definition, baseline=mask.baseline,
+                                   provenance=mask.provenance)
+    with pytest.raises(xhw.ValidationError, match=r"\['label'\] clash with the names"):
+        xhw.build_objects(clash, recipe=recipe(seg()))
+
+
+def test_a_grid_variable_with_an_object_prefix_but_no_clash_is_kept():
+    """only the exact names an ObjectField writes are refused, not their prefixes."""
+    import dataclasses
+
+    from _fixtures import f5_surface
+
+    mask = f5_surface().mask
+    name = "object_domain_fraction"
+    grid = dataclasses.replace(mask.grid, domain_fraction=name)
+    other = xhw.XMask.from_dataset(mask.dataset.rename({"domain_fraction": name}), grid=grid,
+                                   definition=mask.definition, baseline=mask.baseline,
+                                   provenance=mask.provenance)
+    obj = xhw.build_objects(other, recipe=recipe(seg()))
+    obj.check_invariants()
+    obj.check_against(other)
+    assert name in obj.dataset.data_vars
+
+
+def _f5_with_static(old, new):
+    """F5 with the static variable `old` renamed `new`, in the dataset and the grid."""
+    import dataclasses
+
+    from _fixtures import f5_surface
+
+    mask = f5_surface().mask
+    field = {"domain_fraction": "domain_fraction", "cell_area": None}[old]
+    if field:
+        grid = dataclasses.replace(mask.grid, domain_fraction=new)
+    else:
+        grid = dataclasses.replace(mask.grid, cell_measure=dataclasses.replace(
+            mask.grid.cell_measure, var=new))
+    return xhw.XMask.from_dataset(mask.dataset.rename({old: new}), grid=grid,
+                                  definition=mask.definition, baseline=mask.baseline,
+                                  provenance=mask.provenance)
+
+
+def test_a_track_name_is_free_without_tracking_and_refused_with_it():
+    """only the names a route writes are refused: track_* only when it tracks."""
+    mask = _f5_with_static("cell_area", "track_start")
+    obj = xhw.build_objects(mask, recipe=recipe(seg()))
+    obj.check_invariants()
+    obj.check_against(mask)
+    assert obj.dataset["track_start"].dims == mask.dataset["track_start"].dims
+    tracked = recipe(seg(), xhw.RecipeStep.track(min_overlap=0.0, max_gap_days=0,
+                                                 min_duration_days=1))
+    with pytest.raises(xhw.ValidationError, match=r"\['track_start'\] clash with the names"):
+        xhw.build_objects(mask, recipe=tracked)
+
+
+def test_a_grid_variable_named_like_the_object_dimension_is_refused():
+    mask = _f5_with_static("domain_fraction", "object")
+    with pytest.raises(xhw.ValidationError, match=r"\['object'\] clash with the names"):
+        xhw.build_objects(mask, recipe=recipe(seg()))

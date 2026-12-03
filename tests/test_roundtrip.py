@@ -87,6 +87,16 @@ def test_tampered_spec_is_detected_by_stored_id(tmp_path):
         xhw.XMask.from_dataset(tampered(stored, "xhw_definition", "percentile", 95.0))
 
 
+
+def _without_attrs(ds: xr.Dataset) -> xr.Dataset:
+    """`ds` without any attribute, as `Dataset.drop_attrs` (xarray 2024.11 and later) does."""
+    bare = ds.copy()
+    bare.attrs = {}
+    for var in bare.variables.values():
+        var.attrs = {}
+    return bare
+
+
 def test_schema_version_policy_on_datasets():
     ds = f1_point_mhw().mask.to_dataset()
     with pytest.raises(xhw.SchemaError):
@@ -96,7 +106,7 @@ def test_schema_version_policy_on_datasets():
     with pytest.raises(xhw.SchemaError):
         xhw.EventCatalog.from_dataset(ds)                       # not a catalog
     with pytest.raises(xhw.SchemaError):
-        xhw.XMask.from_dataset(ds.drop_attrs())
+        xhw.XMask.from_dataset(_without_attrs(ds))
 
 
 

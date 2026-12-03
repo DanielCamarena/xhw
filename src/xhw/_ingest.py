@@ -31,6 +31,7 @@ from ._objects import (
     set_coordinate_vars,
     static_names,
     vertical_thickness,
+    written_names,
 )
 from ._recipe import Footprint
 from ._schema import check_choice, require
@@ -199,7 +200,8 @@ def ingest_objects(labels: xr.DataArray, *, mask: XMask, kind: str, source: Sour
     external = np.zeros(table.n, dtype=np.int64)
     external[gid] = raw[tt, yy, xx]
     ds = xr.Dataset({"valid": md["valid"].transpose(*order)})
-    for name in static_names(g):
+    for name in static_names(g, written_names(g, labels=True, tracks=kind == "tracks",
+                                              external=True)):
         if name is not None and name in md.data_vars:
             ds[name] = md[name]
     obj_track = np.zeros(table.n, dtype=np.int32)

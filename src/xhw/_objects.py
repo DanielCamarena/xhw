@@ -672,11 +672,37 @@ def vertical_thickness(md, g) -> np.ndarray | None:
     return np.asarray(thick.transpose(*g.spatial_dims).values, dtype=float)
 
 
-def static_names(g) -> list:
-    """Static variables of the mask that the object dataset keeps (domain, measure, thickness)."""
+def written_names(g, *, labels: bool, tracks: bool, external: bool = False) -> set:
+    """Names (variables and dimensions) an ObjectField writes on the grid `g`: with daily
+    labels, the object table; with tracks, the track table; `external` adds the identifiers of
+    ingested labels."""
+    names = {"valid", "processed_mask", "added", "removed"}
+    if labels:
+        names |= {"label", OBJECT_DIM, *_OBJECT_VARS, *_SUPPORT_OBJECT_VARS.get(g.support, ())}
+        if external:
+            names.add("object_external_id")
+    if tracks:
+        names |= {"track_id", TRACK_DIM, *_TRACK_VARS}
+        if external:
+            names.add("track_external_id")
+    return names
+
+
+def static_names(g, written: set = frozenset()) -> list:
+    """Static variables of the mask that the object dataset keeps (domain, measure, domain
+    fraction, thickness): every static variable the grid names, so that the objects pass the
+    same grid check as their mask. `written` are the names the object dataset writes itself
+    (`written_names`): a static variable with one of them is refused."""
     names = [g.domain_mask, g.cell_measure.var]
+    if g.domain_fraction is not None:
+        names.append(g.domain_fraction)
     if g.vertical is not None:
         names.append(g.vertical.thickness)
+    # a static variable of the grid named like a variable or a dimension the object dataset
+    # writes would be overwritten or clash (for example a domain fraction called "label")
+    taken = [name for name in names if name is not None and name in written]
+    require(not taken, f"grid variable(s) {taken} clash with the names of an ObjectField; "
+            "rename them in the dataset and the grid before building objects")
     return names
 
 
@@ -716,7 +742,9 @@ def _assemble(mask, recipe, mode, provenance, source, field, labels, weights, un
     ds = xr.Dataset({"valid": md["valid"].transpose(*order)})
     roles = (g.coords.lat, g.coords.lon, g.coords.depth, g.coords.along)
     ds = ds.assign_coords({name: md[name] for name in roles if name is not None})
-    for name in static_names(g):
+    written = written_names(g, labels=labels is not None,
+                            tracks=labels is not None and recipe.has_track)
+    for name in static_names(g, written):
         if name is not None and name in md.data_vars:
             ds[name] = md[name]
     if labels is not None:

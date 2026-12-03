@@ -623,7 +623,9 @@ def test_a_01_file_drops_a_later_variable_before_reading_its_values():
 
 def test_a_01_graph_on_a_daily_axis_with_a_fraction_of_a_second_is_read():
     """xHW 0.0.1 wrote the window to the second and marked the censoring by position."""
-    exc = row({0: [(2, 5)], 1: [(2, 5)], 8: [(2, 5)], 9: [(2, 5)]})
+    from xhw._catalog import WINDOW_END, WINDOW_START
+
+    exc = row({0: [(2, 5)], 1: [(2, 5)], 7: [(2, 5)], 8: [(2, 5)], 13: [(2, 5)], 14: [(2, 5)]})
     _, g = graph_of(exc)
     ds = schema_01(g)
     for name in list(ds.data_vars):
@@ -631,9 +633,15 @@ def test_a_01_graph_on_a_daily_axis_with_a_fraction_of_a_second_is_read():
             ds[name] = (ds[name].dims, ds[name].values + np.timedelta64(100, "ms"),
                         ds[name].attrs)
     old = xhw.LineageGraph.from_dataset(ds)
-    assert ev(old, "left_censored") == [True, False]
+    assert ev(old, "left_censored") == [True, False, False]
+    assert ev(old, "right_censored") == [False, False, True]
+    old.check_invariants()            # the same comparison as the reader, at the window precision
+    left, right, reason = old._censoring()          # what the tracked catalog would carry
+    assert left.tolist() == [True, False, False] and right.tolist() == [False, False, True]
+    assert reason.tolist() == [WINDOW_START, 0, WINDOW_END]
     wrong = ds.copy()
-    wrong["event_left_censored"] = (ds["event_left_censored"].dims, np.array([False, False]),
+    wrong["event_left_censored"] = (ds["event_left_censored"].dims,
+                                    np.array([False, False, False]),
                                     ds["event_left_censored"].attrs)
     with pytest.raises(SchemaError, match="window edge only"):
         xhw.LineageGraph.from_dataset(wrong)
@@ -651,3 +659,22 @@ def test_negative_open_days_are_read_as_written_and_rejected_by_the_invariants()
     assert back.dataset[name].values.tolist() == [-1]
     with pytest.raises(InvariantError, match="negative open days"):
         back.check_invariants()
+
+
+def test_a_02_graph_compares_its_window_edges_exactly():
+    """the tolerance to the second is only for graphs of schema 0.1: a graph with open days
+    whose stamps moved 100 ms off its window no longer touches the window edge."""
+    _, g = graph_of(row({0: [(2, 5)], 1: [(2, 5)]}))
+    assert ev(g, "left_censored") == [True]
+    ds = g.to_dataset()
+    for name in list(ds.data_vars):
+        if ds[name].dtype.kind == "M":
+            ds[name] = (ds[name].dims, ds[name].values + np.timedelta64(100, "ms"),
+                        ds[name].attrs)
+    moved = xhw.LineageGraph.from_dataset(ds)
+    with pytest.raises(InvariantError, match="event_left_censored"):
+        moved.check_invariants()
+    from xhw._catalog import WINDOW_START
+
+    _, _, reason = moved._censoring()               # the window bit is computed exactly
+    assert not reason[0] & WINDOW_START

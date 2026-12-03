@@ -4,6 +4,7 @@
 """GridSpec.check: time axis, calendar, coordinates, periodicity, domain and measures."""
 
 import numpy as np
+import pandas as pd
 import pytest
 from _fixtures import f4_line, f5_surface, f6_volume, grid, surface_grid
 
@@ -64,6 +65,8 @@ def test_non_datetime_time_rejected():
         surface_grid().check(ds)
 
 
+@pytest.mark.skipif(int(pd.__version__.split(".")[0]) < 2,
+                    reason="pandas 1 cannot hold dates before 1677 in its time index")
 def test_dates_before_gregorian_reform_rejected():
     ds = surface_ds()
     times = np.arange(np.datetime64("1500-01-01"), np.datetime64("1500-01-07")).astype(
@@ -145,3 +148,18 @@ def test_volume_thickness_must_be_positive():
 def test_missing_dimension_rejected():
     with pytest.raises(xhw.ValidationError, match="dimension"):
         grid(spatial_dims=("station",)).check(f5_surface().mask.dataset)
+
+
+@pytest.mark.parametrize("name", ["date", "day's date"])
+def test_the_whole_seconds_remedy_uses_the_name_of_the_time_dimension(name):
+    """the remedy in the message runs as written, also when time is not called ``time``."""
+    import dataclasses
+    import re
+
+    grid = dataclasses.replace(surface_grid(), time_dim=name)
+    ds = surface_ds().rename(time=name)
+    ds = ds.assign_coords({name: ds[name].values + np.timedelta64(100, "ms")})
+    with pytest.raises(xhw.ValidationError, match="fraction of a second") as info:
+        grid.check(ds)
+    remedy = re.search(r"e\.g\. (ds\.assign_coords\(.*\))$", str(info.value)).group(1)
+    grid.check(eval(remedy, {"ds": ds}))
