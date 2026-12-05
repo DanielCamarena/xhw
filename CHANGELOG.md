@@ -4,6 +4,49 @@ All notable changes to xHW are listed here. Versions follow
 [semantic versioning](https://semver.org/) for 0.x: a change of the minor number may break
 existing code, so read the entries before upgrading.
 
+## 0.2.0
+
+Adds compound events and the coupling of atmospheric and marine events, and raises the
+minimum versions of Python and of the libraries. The existing API and the schema versions of
+the existing products do not change; files written by 0.1.x read the same.
+
+### Added
+
+- **Concurrent phases.** `build_compound_phases` returns a `CompoundPhase`: the daily state
+  of each side, the runs of days where both are present (phases), and the relation of every
+  phase with its two parent events, with the lag. Four spatial rules: the same cells
+  (`same_support`), coastal land-sea pairs (`coastal_pairs`), two different regular grids
+  (`coupling_grid`) and water columns of a marine volume (`column_projection`).
+- **Association graph.** `build_coupling_graph` returns a `CouplingGraph` with one node per
+  event and edges for concurrences and precedences, the unit-days that prove each edge, a
+  search status for every node and, optionally, the link of each concurrence to the phases
+  of a `CompoundPhase`. Either side may be given by tracked spacetime events (`TrackedSide`).
+- **Tables for the spatial rules.** `build_nearest_sea_pairs` (`PairsTable`) and
+  `build_overlap_table` (`OverlapTable`), each with a deterministic checksum that the
+  `CouplingSpec` names.
+- `CouplingSpec` is now read by these builders; `max_separation_days` is required with
+  `strategy="event_first"`.
+- [Compound events and coupling](docs/COMPOUND.md), a new guide, and nine new entries in the
+  [API reference](docs/API.md#compound-events-and-coupling).
+
+The results are descriptive: they test no significance and imply no causation.
+
+### Changed
+
+- **Minimum versions.** Python 3.13, NumPy 2.2, SciPy 1.16, xarray 2025.1 and pandas 2.3
+  (pandas is now declared; xHW imports it directly). Extras: Dask 2025.1; for the tests,
+  Matplotlib 3.10, h5netcdf 1.5 and Plotly 6.0. The rule follows the SPEC 0 recommendation of
+  Scientific Python: Python versions released in the last three years and library versions
+  released in the last two.
+- **pygam on Python 3.15.** pygam does not install on Python 3.15, so the `dynamic` and
+  `dev` extras leave it out there. The `gam` baseline keeps working with its default
+  `engine="vectorized"`; only `engine="pygam"` needs pygam.
+
+### Fixes
+
+- `CouplingSpec` stores `min_phase_days` and `lag_window_days` as Python integers when it
+  receives NumPy integers; the `spec_id` does not change.
+
 ## 0.1.1
 
 Corrections of 0.1.0; no change of API or schema versions. Files written by 0.1.0 read the same.

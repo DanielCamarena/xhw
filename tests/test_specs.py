@@ -209,6 +209,16 @@ def test_coupling_normalizes_numeric_parameters():
     assert spec.spec_id == coupling().spec_id
 
 
+def test_coupling_stores_numpy_integers_as_int():
+    """A NumPy integer is accepted and stored as a Python int, with the same identifier."""
+    spec = coupling(min_phase_days=np.int64(2), lag_window_days=(np.int32(-5), np.int64(5)))
+    assert type(spec.min_phase_days) is int and spec.min_phase_days == 2
+    assert all(type(v) is int for v in spec.lag_window_days)
+    assert spec.lag_window_days == (-5, 5)
+    assert spec.spec_id == coupling(min_phase_days=2).spec_id
+    assert xhw.CouplingSpec.from_dict(spec.to_dict()) == spec
+
+
 # spec_id of CouplingSpec 0.1 recipes, computed before max_separation_days existed:
 # the new optional field must leave them unchanged.
 HISTORICAL_COUPLING_IDS = [

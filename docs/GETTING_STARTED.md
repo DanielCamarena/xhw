@@ -4,7 +4,7 @@
 
 ## Install in an environment
 
-Run commands from the repository root. Python 3.11+ works on Windows and Linux;
+Run commands from the repository root. Python 3.13+ works on Windows and Linux;
 the tutorials use `pathlib`, without operating-system-specific data paths.
 
 ```bash
@@ -24,7 +24,7 @@ python examples/quickstart.py
 The first line should read:
 
 ```text
-xHW 0.1.1: known 10-day synthetic event detected
+xHW <version>: known 10-day synthetic event detected
 ```
 
 The following xarray table contains event starts, ends, durations and maximum
@@ -76,6 +76,14 @@ requirements. Restart it, then **Run All**. The tutorials need no data files.
 For cell-level duration and intensity, stop at `build_catalog`. For connected
 geometry, add `build_objects`. For cross-day identity, include a track step. For
 multiple-parent transitions and branch metrics, add `build_lineage`.
+
+- **[A catalog for my daily SST](../examples/README.md#your-own-daily-file)**: per-cell events
+  with start, end, duration and maximum intensity.
+- **[Daily patches and genealogy](OBJECTS.md)**: connected patches, tracks and the lineage graph.
+- **[Every stage in one session](SST_TO_GENEALOGY.md)**: synthetic SST through baseline,
+  detection, catalog, objects, tracking and genealogy, as one runnable session.
+- **[See a split and a merge](TUTORIALS.md#synthetic)**: an executed synthetic example with one
+  split, one merge and four branches.
 
 Installing a library does not install tutorial files into your Python environment.
 Use a source checkout or the sdist to obtain the documentation and notebooks.

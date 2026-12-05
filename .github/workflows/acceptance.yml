@@ -8,7 +8,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ['3.11', '3.12']
+        python: ['3.13', '3.14']
     runs-on: ${{ matrix.os }}
     env:
       OPENBLAS_NUM_THREADS: '1'
@@ -29,20 +29,30 @@ jobs:
       - run: python -m pytest
       - run: python -m ruff check .
   minimal:
+    # the declared minimums (SPEC 0) on the oldest supported Python, with the full suite
     runs-on: ubuntu-latest
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      DASK_NUM_WORKERS: '2'
+      MPLBACKEND: Agg
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.13'
       - run: python -m pip install build
       - run: python -m build
       - shell: bash
-        run: python -m pip install "$(find dist -name '*.whl')" 'numpy==1.24.0' 'scipy==1.11.0' 'xarray==2023.1.0' 'pandas<2'
-      - run: python examples/quickstart.py
-      - run: python -m pip install pytest
-      - run: python -m pytest --noconftest tests/test_intensity_contract.py
+        run: >-
+          python -m pip install "$(find dist -name '*.whl')[dev]"
+          'numpy==2.2.0' 'scipy==1.16.0' 'xarray==2025.1.0' 'pandas==2.3.0'
+          'dask[array]==2025.1.0' 'statsmodels==0.15.0' 'pygam==0.12.0'
+          'matplotlib==3.10.0' 'h5netcdf==1.5.0' 'plotly==6.0.0'
       - run: python -m pip check
+      - run: python examples/quickstart.py
+      - run: python -m pytest
   tutorials:
     runs-on: ubuntu-latest
     env:
@@ -55,7 +65,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.13'
       - run: python -m pip install '.[dev]' -r examples/requirements-interactive.txt build twine
       - run: python examples/execute_notebooks.py --output-dir results/notebooks
       - run: python tools/validate_docs.py

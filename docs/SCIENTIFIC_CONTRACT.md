@@ -23,8 +23,12 @@ baseline serves only the locations it was fitted on: `detect` compares the spati
 coordinates shared by baseline and data (absolute tolerance 1e-6 for numbers) and matches
 by position a coordinate that either side lacks.
 
-`CouplingSpec` validates declarative metadata and catalog identities; it does not
-compute associations. Presence of metadata fields alone is not an executed analysis.
+`CouplingSpec` declares an association rule; `build_compound_phases` and
+`build_coupling_graph` compute it on the native supports of the two sides, through an
+explicit spatial rule, without regridding before detection. Their results describe
+concurrence and precedence of detected events: they test no significance and imply no
+causation. A missing day stays unknown and censors what it touches. See the
+[compound guide](COMPOUND.md).
 
 ## Temporal extremes
 

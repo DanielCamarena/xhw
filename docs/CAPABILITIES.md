@@ -28,13 +28,17 @@ execution alone does not grant scientific approval.
 | Non-finite values and short windows | detect, interpolate_gaps, aggregate_daily | [non-finite](../tests/test_nonfinite.py), [short windows](../tests/test_short_windows.py), [materialization](../tests/test_materialization.py) | [Scientific contract](SCIENTIFIC_CONTRACT.md) |
 | Serialization and identity | to_dataset/from_dataset; spec JSON | [round trips](../tests/test_roundtrip.py), [public API snapshot](../tests/test_api_snapshot.py) | API walkthrough |
 | Figures (example code, not API) | none; [plotting.py](../examples/plotting.py) over xarray/Matplotlib | [documented code test](../tests/test_documentation_code.py) runs the README and plotting guide | [Plotting guide](PLOTTING.md); both tutorials |
-| Declarative association metadata | CouplingSpec | [metadata tests](../tests/test_specs.py); no association engine | Explicitly labelled declarative in API |
+| Concurrent phases on a common support | build_compound_phases (`same_support`), CompoundPhase | [hand-computed cases](../tests/test_compound_fixtures.py), [phases](../tests/test_compound.py), [frozen schema](../tests/test_compound_schema.py) | [Compound guide](COMPOUND.md) |
+| Coastal land-sea pairs | build_nearest_sea_pairs, PairsTable, `coastal_pairs` | [pairs and day alignment](../tests/test_compound_pairs.py) | [Compound guide](COMPOUND.md#coastal-pairs) |
+| Different grids and water columns | build_overlap_table, OverlapTable, `coupling_grid`, `column_projection` | [grid remapping and bands](../tests/test_compound_grid.py), [columns](../tests/test_compound_column.py) | [Compound guide](COMPOUND.md#different-grids) |
+| Event association graph, including tracked events | build_coupling_graph, CouplingGraph, TrackedSide, CouplingSpec | [hand-computed graphs with an independent oracle](../tests/test_coupling_fixtures.py), [graph rules, memory and Dask](../tests/test_coupling.py), [spec tests](../tests/test_specs.py) | [Compound guide](COMPOUND.md#association-graph-event_first) |
 
 ## Review states
 
 | Material | Execution state | Scientific review state |
 |---|---|---|
 | Small synthetic event geometry | Executed; manual numerical expectations and invariants checked | Constructed illustration, not a climate-data conclusion |
+| Compound phases and association graphs | Executed on hand-computed synthetic cases with independent oracles | Constructed illustration; no real-data compound case is published yet |
 | Synthetic Peru reconstruction | Executed; generator, tests and run record agree (the record's source checksum is reproduced by the generator) | Illustration of the API, not a climate result |
 | Real-data cases (OISST, OSTIA, ERA5, GLORYS) | Executed and reproduced in [xhw-benchmark](https://github.com/DanielCamarena/xhw-benchmark) | OISST temporal reference approved; every other summary pending scientific review |
 

@@ -75,7 +75,7 @@ regional borders do not wrap by default.
 
 ## Add tracking explicitly
 
-The complete synthetic tutorial uses:
+The [complete synthetic tutorial](TUTORIALS.md#synthetic) uses:
 
 ```python
 recipe = xhw.SpatialRecipe(input_layer="event_membership", steps=(
@@ -145,6 +145,7 @@ flowchart LR
 
 *Conceptual diagram of the executed central synthetic event: four branches,
 20 daily patches, one split and one merge in a single 15-day spacetime event.*
+**[Open the executed notebook](../examples/synthetic.ipynb)** to compare it with the run.
 
 Dominance is an annotation, not permission to delete the other parent or child.
 Tracker identity, a branch and a spacetime event are different concepts, even

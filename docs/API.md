@@ -1,8 +1,8 @@
 # Public API reference
 
-[Index](README.md) · [Processing guide](PIPELINE.md) · [Examples](TUTORIALS.md)
+[Index](README.md) · [Processing guide](PIPELINE.md) · [Worked tutorials](TUTORIALS.md)
 
-This reference covers all **44** exports in `xhw.__all__`, inspected against the installed publication **0.1.1**. Signatures below are real signatures, including defaults and keyword-only arguments. Private storage constructors are shown for completeness; create scientific products using factories or `from_dataset`.
+This reference covers all **53** exports in `xhw.__all__`, inspected against the publication candidate **0.2.0**. Signatures below are real signatures, including defaults and keyword-only arguments. Private storage constructors are shown for completeness; create scientific products using factories or `from_dataset`.
 
 ## Shared conventions
 
@@ -181,6 +181,179 @@ Optionally partition merge geometry into branches using the mask and a declared 
 partitioned = xhw.partition_merges(objects, mask)
 partitioned.check_against(mask)
 ```
+
+## Compound events and coupling
+
+Builders and products that relate an atmospheric and a marine side detected separately; see the [compound guide](COMPOUND.md). Results are descriptive: no significance test and no causal attribution.
+
+### build_compound_phases
+
+```python
+xhw.build_compound_phases(ahw, mhw, coupling: 'CouplingSpec', *, window=None, provenance: 'Provenance | None' = None, pairs: 'PairsTable | None' = None, time_matching: 'str | None' = None, on_day_definition_mismatch: 'str' = 'warn', day_shift: 'int' = 0, overlap: 'OverlapTable | None' = None, tolerance: 'float | None' = None, tile_cells: 'int | None' = None) -> 'CompoundPhase'
+```
+
+Concurrent phases (`mask_first`) of an atmospheric and a marine side, each an `(XMask, EventCatalog)` tuple, under one of the four spatial rules of `coupling`. `pairs` (coastal_pairs) and `overlap` (coupling_grid, or column_projection on another horizontal grid) must be the tables whose checksums `coupling` names; `tolerance` is required by coupling_grid and column_projection. `time_matching` pairs days by `date` or `exact` stamps; `day_shift` (-1, 0, +1; coastal_pairs and coupling_grid) is a declared sensitivity trial of the label alignment, stored as an attribute. `window` is an inclusive evaluation window of the atmospheric axis. Eager: computes both masks; states are time x units arrays. Descriptive only. See the [compound guide](COMPOUND.md).
+
+```python
+phases = xhw.build_compound_phases((ahw_mask, ahw_catalog), (mhw_mask, mhw_catalog), coupling)
+phases.check_invariants()
+```
+
+### build_coupling_graph
+
+```python
+xhw.build_coupling_graph(ahw, mhw, coupling: 'CouplingSpec', *, window=None, pairs: 'PairsTable | None' = None, overlap: 'OverlapTable | None' = None, tolerance: 'float | None' = None, phases: 'CompoundPhase | None' = None, provenance: 'Provenance | None' = None, time_matching: 'str | None' = None, on_day_definition_mismatch: 'str' = 'warn', max_working_bytes: 'int' = 536870912, tile_cells: 'int | None' = None) -> 'CouplingGraph'
+```
+
+Event-first association graph (`event_first`, `max_separation_days` required). Each side is an `(XMask, EventCatalog)` tuple with a `point_temporal` catalog or a `TrackedSide`. Edges are concurrences and precedences with at most `max_separation_days` days strictly between; `lag_window_days` only sets `edge_lag_in_window`. A precedence that a censored end leaves open is `pending`; every node gets a search status. `phases` optionally links concurrences to a compatible CompoundPhase. Stops with `MemoryError` before exceeding `max_working_bytes` (an estimate); `tile_cells` bands the coupling_grid build with an identical result. Eager. Descriptive only: association and precedence are not causation.
+
+```python
+graph = xhw.build_coupling_graph((ahw_mask, ahw_catalog), (mhw_mask, mhw_catalog), coupling)
+graph.check_invariants()
+```
+
+### build_nearest_sea_pairs
+
+```python
+xhw.build_nearest_sea_pairs(ahw: 'XMask', mhw: 'XMask', *, max_distance_km: 'float', tie_tolerance_km: 'float' = 1e-09, ties: 'str' = 'first', band_km: 'tuple[float, float] | None' = None, min_land_fraction: 'float | None' = None) -> 'PairsTable'
+```
+
+Pair each land cell of the AHW mask (`air_over_land`) with its nearest sea cell of the MHW mask (`ocean`) by great-circle distance between cell centres, up to `max_distance_km`. `ties` is `first` or `all`; `band_km` keeps land cells whose nearest sea cell is in `(lo, hi]`; `min_land_fraction` needs a `domain_fraction` grid variable. Returns a PairsTable with a deterministic checksum.
+
+```python
+pairs = xhw.build_nearest_sea_pairs(ahw_mask, mhw_mask, max_distance_km=50.0)
+print(pairs.n_pairs, pairs.checksum)
+```
+
+### build_overlap_table
+
+```python
+xhw.build_overlap_table(source: 'XMask', target: 'XMask', *, min_coverage: 'float | None' = None) -> 'OverlapTable'
+```
+
+Exact overlap on the sphere of the cells of two regular latitude-longitude grids: `source` is the remapped side and `target` the grid of the result. Only grids and domain masks are read. `min_coverage` in (0, 1] keeps target cells whose eligible area covers at least that fraction. Builds O(pieces) arrays in memory. Returns an OverlapTable with a deterministic checksum.
+
+```python
+overlap = xhw.build_overlap_table(ahw_mask, mhw_mask)
+print(overlap.n_cells, overlap.n_pieces)
+```
+
+### CompoundPhase
+
+```python
+xhw.CompoundPhase(_dataset: 'xr.Dataset', coupling: 'CouplingSpec', grid_a: 'GridSpec', grid_m: 'GridSpec', definition_a: 'DefinitionSpec', definition_m: 'DefinitionSpec', baseline_a: 'BaselineSpec', baseline_m: 'BaselineSpec', provenance: 'Provenance', analysis_mode: 'str', source_mask_run_id_a: 'str', source_mask_run_id_m: 'str', source_catalog_run_id_a: 'str', source_catalog_run_id_m: 'str', window_start: 'str', window_end: 'str', geometry_evidence: 'str', schema_version: 'str' = '0.1') -> None
+```
+
+Result of `build_compound_phases`: daily states `state_a`, `state_m`, `state_joint`, the phase field `phase_id`, per-unit tallies and the `phase`, `relation` and `parent` tables; with coastal_pairs also the pairs, per-source-event summaries and union totals. Schema 0.1. Build it with the factory; read a saved one with `from_dataset`.
+
+```python
+restored = xhw.CompoundPhase.from_dataset(phases.to_dataset())
+restored.check_invariants()
+```
+
+Public fields: `coupling`, `grid_a`, `grid_m`, `definition_a`, `definition_m`, `baseline_a`, `baseline_m`, `provenance`, `analysis_mode`, `source_mask_run_id_a`, `source_mask_run_id_m`, `source_catalog_run_id_a`, `source_catalog_run_id_m`, `window_start`, `window_end`, `geometry_evidence`, `schema_version`.
+
+Inspection properties: `dataset`, `overlap`, `pairs`.
+
+Public methods (inherited serialization methods included):
+
+```python
+check_invariants(self) -> 'None'
+from_dataset(ds: 'xr.Dataset', *, copy: 'bool' = False) -> 'CompoundPhase'
+to_dataset(self) -> 'xr.Dataset'
+```
+
+### CouplingGraph
+
+```python
+xhw.CouplingGraph(_dataset: 'xr.Dataset', coupling: 'CouplingSpec', grid_a: 'GridSpec', grid_m: 'GridSpec', definition_a: 'DefinitionSpec', definition_m: 'DefinitionSpec', baseline_a: 'BaselineSpec', baseline_m: 'BaselineSpec', provenance: 'Provenance', analysis_mode: 'str', source_mask_run_id_a: 'str', source_mask_run_id_m: 'str', source_catalog_run_id_a: 'str', source_catalog_run_id_m: 'str', window_start: 'str', window_end: 'str', schema_version: 'str' = '0.1') -> None
+```
+
+Result of `build_coupling_graph`: tables along `node`, `edge`, `witness` and `edge_phase`. Edges are stored as (A, M) pairs; the direction of a precedence is in `edge_association_type`. `check_against` rebuilds the graph from its sources and compares every table. `edge_view` returns one edge with its nodes, witnesses and phase links. Schema 0.1.
+
+```python
+edge = graph.edge_view(int(graph.dataset.edge_number.values[0]))
+graph.check_against((ahw_mask, ahw_catalog), (mhw_mask, mhw_catalog))
+```
+
+Public fields: `coupling`, `grid_a`, `grid_m`, `definition_a`, `definition_m`, `baseline_a`, `baseline_m`, `provenance`, `analysis_mode`, `source_mask_run_id_a`, `source_mask_run_id_m`, `source_catalog_run_id_a`, `source_catalog_run_id_m`, `window_start`, `window_end`, `schema_version`.
+
+Inspection properties: `dataset`, `phase_link_status`.
+
+Public methods (inherited serialization methods included):
+
+```python
+check_against(self, ahw, mhw, *, pairs: 'PairsTable | None' = None, overlap: 'OverlapTable | None' = None, phases: 'CompoundPhase | None' = None, max_working_bytes: 'int' = 536870912, tile_cells: 'int | None' = None) -> 'None'
+check_invariants(self) -> 'None'
+edge_view(self, edge_number: 'int') -> 'xr.Dataset'
+from_dataset(ds: 'xr.Dataset', *, copy: 'bool' = False) -> 'CouplingGraph'
+to_dataset(self) -> 'xr.Dataset'
+```
+
+### PairsTable
+
+```python
+xhw.PairsTable(_dataset: 'xr.Dataset') -> None
+```
+
+Saved coastal pairs along dimension `pair`: indices and coordinates of both cells, unrounded distance, number of ties, declared band and land fraction (NaN when not checked). `checksum` is the value to put in `spatial_params` as `pairs_table`.
+
+```python
+restored = xhw.PairsTable.from_dataset(pairs.to_dataset())
+assert restored.checksum == pairs.checksum
+```
+
+Inspection properties: `checksum`, `dataset`, `land_dims`, `max_distance_km`, `n_pairs`, `sea_dims`.
+
+Public methods (inherited serialization methods included):
+
+```python
+cell_keys(self) -> 'tuple[np.ndarray, np.ndarray]'
+check_invariants(self) -> 'None'
+from_dataset(ds: 'xr.Dataset') -> 'PairsTable'
+locate(self, ahw: 'XMask', mhw: 'XMask') -> 'tuple[np.ndarray, np.ndarray]'
+to_dataset(self) -> 'xr.Dataset'
+```
+
+### OverlapTable
+
+```python
+xhw.OverlapTable(_dataset: 'xr.Dataset') -> None
+```
+
+Saved overlap pieces along dimension `piece`: indices and centres of both cells, exact intersection area, geometric areas, eligible area and coverage of the target cell, and declared cell measures (informative). `checksum` is the value to put in `spatial_params` as `grid`.
+
+```python
+restored = xhw.OverlapTable.from_dataset(overlap.to_dataset())
+assert restored.checksum == overlap.checksum
+```
+
+Inspection properties: `checksum`, `dataset`, `min_coverage`, `n_cells`, `n_pieces`, `source_dims`, `target_dims`.
+
+Public methods (inherited serialization methods included):
+
+```python
+cell_ids(self) -> 'np.ndarray'
+check_invariants(self) -> 'None'
+first_pieces(self) -> 'np.ndarray'
+from_dataset(ds: 'xr.Dataset') -> 'OverlapTable'
+locate(self, source: 'XMask', target: 'XMask') -> 'tuple[np.ndarray, np.ndarray]'
+to_dataset(self) -> 'xr.Dataset'
+```
+
+### TrackedSide
+
+```python
+xhw.TrackedSide(mask: 'XMask', local: 'EventCatalog', objects: 'ObjectField', lineage: 'LineageGraph', tracked: 'EventCatalog')
+```
+
+One side of `build_coupling_graph` given by tracked spacetime events: the XMask, its `point_temporal` catalog (`local`), the ObjectField, the LineageGraph and its `object_tracked` catalog (`tracked`). The five products must form one provenance chain; each active tracked event is one node. A named tuple.
+
+```python
+side = xhw.TrackedSide(mhw_mask, mhw_catalog, objects, lineage, tracked_catalog)
+```
+
+Public fields: `mask`, `local`, `objects`, `lineage`, `tracked`.
 
 ## Metadata contracts
 
@@ -475,15 +648,18 @@ to_json(self) -> 'str'
 xhw.CouplingSpec(*, strategy: "Literal['event_first', 'mask_first']", phenomena: 'tuple[str, str]', spatial_rule: "Literal['same_support', 'coupling_grid', 'coastal_pairs', 'column_projection']", spatial_params: 'tuple[tuple[str, str | float], ...]', lag_window_days: 'tuple[int, int]', membership_basis: "Literal['exceedance', 'event_membership']", min_phase_days: 'int', matching: "Literal['many_to_many']", max_separation_days: 'int | None' = None) -> None
 ```
 
-DECLARATIVE ONLY. Validates association metadata, spatial rule, lag window, membership basis and participating catalog identities. check_catalogs checks contracts; it does not compute associations, compound detections or causal attribution. Do not present schema fields as an executed capability.
+The association rule read by `build_compound_phases` (`strategy="mask_first"`) and `build_coupling_graph` (`strategy="event_first"`). The spec itself validates metadata, spatial rule, lag window, membership basis and participating catalog identities (`check_catalogs`); the builders compute the association. Required `spatial_params` per rule: none for `same_support`; `pairs_table` (a PairsTable checksum) and `max_distance_km` for `coastal_pairs`; `grid` (an OverlapTable checksum), `remap` (only `"fractional_coverage"`) and `binarization_threshold` (in (0, 1]) for `coupling_grid`; `depth_min_m` and `depth_max_m` for `column_projection`. The spec accepts `column_projection` with those two keys, but both builders also need `column_threshold` and `min_vertical_coverage` (no default) and a `tolerance` with `0 <= tolerance < column_threshold`. `lag_window_days` only marks relations and edges as inside or outside the window; it never removes them. See the [compound guide](COMPOUND.md#the-coupling-rule).
 
 ```python
-print(inspect.signature(xhw.CouplingSpec))  # construction contract, not an analysis engine
+coupling = xhw.CouplingSpec(strategy="event_first", phenomena=("ahw", "mhw"),
+                            spatial_rule="same_support", spatial_params=(),
+                            lag_window_days=(-10, 10), membership_basis="event_membership",
+                            min_phase_days=1, matching="many_to_many", max_separation_days=3)
 ```
 
-With `spatial_rule="column_projection"`, `spatial_params` also accepts `column_threshold` and `min_vertical_coverage`, each in (0, 1], and the horizontal grid keys `grid`, `remap` (only `"fractional_coverage"`) and `binarization_threshold` (in (0, 1]), all three or none. `max_separation_days` is `None` or an integer >= 0 and applies only to `strategy="event_first"`. Absent, these leave the `spec_id` unchanged. They are declarative: this release computes no association.
+With `spatial_rule="column_projection"`, `spatial_params` also accepts `column_threshold` and `min_vertical_coverage`, each in (0, 1], and the horizontal grid keys `grid`, `remap` (only `"fractional_coverage"`) and `binarization_threshold` (in (0, 1]), all three or none. `max_separation_days` is `None` or an integer >= 0 and applies only to `strategy="event_first"`, where `build_coupling_graph` requires it. Absent, these leave the `spec_id` unchanged. NumPy integers are accepted and stored as Python `int`.
 
-Public fields: `strategy`, `phenomena`, `spatial_rule`, `spatial_params`, `lag_window_days`, `membership_basis`, `min_phase_days`, `matching`.
+Public fields: `strategy`, `phenomena`, `spatial_rule`, `spatial_params`, `lag_window_days`, `membership_basis`, `min_phase_days`, `matching`, `max_separation_days`.
 
 Inspection properties: `short_id`, `spec_id`.
 
@@ -796,10 +972,10 @@ transitions(self) -> 'xr.Dataset'
 ### __version__
 
 ```python
-xhw.__version__ = '0.1.1'
+xhw.__version__ = '0.2.0'
 ```
 
-Installed distribution version, distinct from the schema versions of each serialized entity. This reference was inspected against publication 0.1.1.
+Installed distribution version, distinct from the schema versions of each serialized entity. This reference was inspected against the publication candidate 0.2.0.
 
 ```python
 print(xhw.__version__)

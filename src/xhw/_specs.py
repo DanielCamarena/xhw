@@ -875,9 +875,11 @@ class CouplingSpec(SpecBase):
         lag = self.lag_window_days
         require(isinstance(lag, tuple) and len(lag) == 2 and all(is_int(v) for v in lag)
                 and lag[0] <= lag[1], "lag_window_days must be (min, max) ints with min <= max")
+        _set(self, "lag_window_days", (int(lag[0]), int(lag[1])))
         check_choice("membership_basis", self.membership_basis, ("exceedance", "event_membership"))
         require(is_int(self.min_phase_days) and self.min_phase_days >= 1,
                 "min_phase_days must be an explicit int >= 1")
+        _set(self, "min_phase_days", int(self.min_phase_days))
         check_choice("matching", self.matching, ("many_to_many",))
         if self.max_separation_days is not None:
             require(self.strategy == "event_first",

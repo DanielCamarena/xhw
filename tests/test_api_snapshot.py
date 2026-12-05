@@ -14,16 +14,19 @@ import xhw
 
 EXPECTED_ALL = [
     "BaselineResult", "BaselineSpec", "CalendarNotSupportedError", "CellMeasure",
-    "CoordRoles", "CouplingSpec", "DailyComponent", "DefinitionSpec",
+    "CompoundPhase", "CoordRoles", "CouplingGraph", "CouplingSpec", "DailyComponent",
+    "DefinitionSpec",
     "EventCatalog",
     "Footprint", "GridSpec",
     "InvariantError", "LineageGraph", "LinkPolicy", "MinArea", "NativeGrid",
-    "NotSupportedError", "ObjectField",
+    "NotSupportedError", "ObjectField", "OverlapTable", "PairsTable",
     "ProcessingStep", "Provenance", "RecipeStep",
-    "SchemaError", "SourceRef", "SpatialRecipe", "UnitsError", "ValidationError", "VerticalSpec",
+    "SchemaError", "SourceRef", "SpatialRecipe", "TrackedSide", "UnitsError", "ValidationError",
+    "VerticalSpec",
     "XHWDataQualityWarning", "XHWError", "XHWSchemaWarning", "XMask", "__version__",
-    "aggregate_daily", "build_catalog", "build_lineage",
-    "build_objects", "compare_objects",
+    "aggregate_daily", "build_catalog", "build_compound_phases", "build_coupling_graph",
+    "build_lineage",
+    "build_nearest_sea_pairs", "build_objects", "build_overlap_table", "compare_objects",
     "detect",
     "fit_baseline", "in_base_rates", "ingest_objects", "interpolate_gaps", "neighbor_fraction",
     "partition_merges",
@@ -34,9 +37,30 @@ EXPECTED_ALL = [
 # ObjectField, build_objects, ingest_objects, compare_objects, neighbor_fraction.
 # genealogy additions: LinkPolicy, LineageGraph, build_lineage,
 # partition_merges
+# compound event additions: CompoundPhase, PairsTable, OverlapTable,
+# build_compound_phases, build_nearest_sea_pairs, build_overlap_table, CouplingGraph,
+# TrackedSide, build_coupling_graph
 
 # (field name, annotation, required)
 EXPECTED_FIELDS = {
+    "CompoundPhase": [('_dataset', 'xr.Dataset', True), ('coupling', 'CouplingSpec', True),
+        ('grid_a', 'GridSpec', True), ('grid_m', 'GridSpec', True), ('definition_a',
+        'DefinitionSpec', True), ('definition_m', 'DefinitionSpec', True), ('baseline_a',
+        'BaselineSpec', True), ('baseline_m', 'BaselineSpec', True), ('provenance', 'Provenance',
+        True), ('analysis_mode', 'str', True), ('source_mask_run_id_a', 'str', True),
+        ('source_mask_run_id_m', 'str', True), ('source_catalog_run_id_a', 'str', True),
+        ('source_catalog_run_id_m', 'str', True), ('window_start', 'str', True), ('window_end',
+        'str', True), ('geometry_evidence', 'str', True), ('schema_version', 'str', False)],
+    "CouplingGraph": [('_dataset', 'xr.Dataset', True), ('coupling', 'CouplingSpec', True),
+        ('grid_a', 'GridSpec', True), ('grid_m', 'GridSpec', True), ('definition_a',
+        'DefinitionSpec', True), ('definition_m', 'DefinitionSpec', True), ('baseline_a',
+        'BaselineSpec', True), ('baseline_m', 'BaselineSpec', True), ('provenance', 'Provenance',
+        True), ('analysis_mode', 'str', True), ('source_mask_run_id_a', 'str', True),
+        ('source_mask_run_id_m', 'str', True), ('source_catalog_run_id_a', 'str', True),
+        ('source_catalog_run_id_m', 'str', True), ('window_start', 'str', True), ('window_end',
+        'str', True), ('schema_version', 'str', False)],
+    "OverlapTable": [('_dataset', 'xr.Dataset', True)],
+    "PairsTable": [('_dataset', 'xr.Dataset', True)],
     "SourceRef": [
         ("dataset_id", "str", True), ("variable", "str", True), ("accessed", "str", True),
         ("product_status", "Literal['final', 'preliminary', 'unknown']", True),
@@ -217,6 +241,12 @@ EXPECTED_METHODS = {
                      "dataset", "phenomenon", "definition_id", "baseline_id"},
     "ObjectField": {"from_dataset", "to_dataset", "check_invariants", "check_against", "dataset",
                     "has_label", "has_track"},
+    "CompoundPhase": {"from_dataset", "to_dataset", "check_invariants", "dataset", "pairs",
+                      "overlap"},
+    "CouplingGraph": {"from_dataset", "to_dataset", "check_invariants", "check_against",
+                      "dataset", "edge_view", "phase_link_status"},
+    "PairsTable": {"from_dataset", "to_dataset", "check_invariants", "dataset", "checksum"},
+    "OverlapTable": {"from_dataset", "to_dataset", "check_invariants", "dataset", "checksum"},
     "LineageGraph": {"from_dataset", "to_dataset", "check_invariants", "check_against",
                      "dataset", "transitions", "members", "series", "maps", "node_type_names",
                      "to_event_catalog", "check_catalog"},
@@ -256,6 +286,25 @@ EXPECTED_SIGNATURES = {
                        "name: 'str | None' = None) -> 'xr.Dataset'",
     "build_catalog": "(mask: 'XMask', *, analysis_mode: 'str', "
                      "provenance: 'Provenance | None' = None) -> 'EventCatalog'",
+    "build_compound_phases": "(ahw, mhw, coupling: 'CouplingSpec', *, window=None, provenance: "
+                             "'Provenance | None' = None, pairs: 'PairsTable | None' = None, "
+                             "time_matching: 'str | None' = None, on_day_definition_mismatch: "
+                             "'str' = 'warn', day_shift: 'int' = 0, overlap: 'OverlapTable | None' "
+                             "= None, tolerance: 'float | None' = None, tile_cells: 'int | None' = "
+                             "None) -> 'CompoundPhase'",
+    "build_coupling_graph": "(ahw, mhw, coupling: 'CouplingSpec', *, window=None, pairs: "
+                            "'PairsTable | None' = None, overlap: 'OverlapTable | None' = None, "
+                            "tolerance: 'float | None' = None, phases: 'CompoundPhase | None' = "
+                            "None, provenance: 'Provenance | None' = None, time_matching: 'str | "
+                            "None' = None, on_day_definition_mismatch: 'str' = 'warn', "
+                            "max_working_bytes: 'int' = 536870912, tile_cells: 'int | None' = "
+                            "None) -> 'CouplingGraph'",
+    "build_nearest_sea_pairs": "(ahw: 'XMask', mhw: 'XMask', *, max_distance_km: 'float', "
+                               "tie_tolerance_km: 'float' = 1e-09, ties: 'str' = 'first', band_km: "
+                               "'tuple[float, float] | None' = None, min_land_fraction: 'float | "
+                               "None' = None) -> 'PairsTable'",
+    "build_overlap_table": "(source: 'XMask', target: 'XMask', *, min_coverage: 'float | None' = "
+                           "None) -> 'OverlapTable'",
     "build_lineage": "(objects: 'ObjectField', *, policy: 'LinkPolicy | None' = None, "
                      "analysis_mode: 'str | None' = None, merge_rule: 'str' = 'new_event', "
                      "field: 'xr.DataArray | None' = None, weighted: 'bool' = True, "
@@ -293,7 +342,9 @@ EXPECTED_DEFAULTS = {
     "BaselineResult": {"schema_version": "'0.2'"},
     "BaselineSpec": {"params": "()", "in_base_correction": "'none'"},
     "CellMeasure": {"var": "None", "units": "None"},
+    "CompoundPhase": {"schema_version": "'0.1'"},
     "CoordRoles": {"lat": "None", "lon": "None", "depth": "None", "along": "None"},
+    "CouplingGraph": {"schema_version": "'0.1'"},
     "CouplingSpec": {"max_separation_days": "None"},
     "DefinitionSpec": {"components": "None"},
     "EventCatalog": {"schema_version": "'0.2'"},
@@ -356,6 +407,40 @@ def test_spatial_defaults():
 def test_private_import_does_not_leak_into_the_namespace():
     assert not hasattr(xhw, "version")
     assert isinstance(xhw.__version__, str)
+
+
+def test_the_compound_phase_names_are_the_implementation():
+    """The public names are the private implementation, not wrappers."""
+    from xhw import _compound, _compound_grid, _compound_pairs
+
+    assert xhw.build_compound_phases is _compound.build_compound_phases
+    assert xhw.CompoundPhase is _compound.CompoundPhase
+    assert xhw.build_nearest_sea_pairs is _compound_pairs.build_nearest_sea_pairs
+    assert xhw.PairsTable is _compound_pairs.PairsTable
+    assert xhw.build_overlap_table is _compound_grid.build_overlap_table
+    assert xhw.OverlapTable is _compound_grid.OverlapTable
+    assert not hasattr(xhw, "layer_bounds")
+
+
+def test_the_coupling_names_are_the_implementation():
+    """The public names are the private implementation, not wrappers; the codes
+    of the graph stay private (they travel as flag_values / flag_meanings)."""
+    from xhw import _coupling
+
+    assert xhw.build_coupling_graph is _coupling.build_coupling_graph
+    assert xhw.CouplingGraph is _coupling.CouplingGraph
+    assert xhw.TrackedSide is _coupling.TrackedSide
+    assert not hasattr(xhw, "TYPE_MEANINGS")
+
+
+def test_tracked_side_fields():
+    """TrackedSide is a NamedTuple of the five products of a tracked side."""
+    assert xhw.TrackedSide._fields == ("mask", "local", "objects", "lineage", "tracked")
+    names = {k: getattr(v, "__forward_arg__", v) for k, v in
+             xhw.TrackedSide.__annotations__.items()}
+    assert names == {
+        "mask": "XMask", "local": "EventCatalog", "objects": "ObjectField",
+        "lineage": "LineageGraph", "tracked": "EventCatalog"}
 
 
 # Public methods of the classes in __all__ defined in the class body (own, not inherited):
@@ -465,6 +550,50 @@ EXPECTED_METHOD_SIGNATURES = {
     'XMask.intensity': ('method', "(self) -> 'xr.DataArray'"),
     'XMask.to_dataset': ('method', "(self) -> 'xr.Dataset'"),
     'XMask.check_invariants': ('method', "(self) -> 'None'"),
+    'CompoundPhase.check_invariants': ('method', "(self) -> 'None'"),
+    'CompoundPhase.dataset': ('property', ''),
+    'CompoundPhase.from_dataset': ('classmethod',
+        "(cls, ds: 'xr.Dataset', *, copy: 'bool' = False) -> 'CompoundPhase'"),
+    'CompoundPhase.overlap': ('property', ''),
+    'CompoundPhase.pairs': ('property', ''),
+    'CompoundPhase.to_dataset': ('method', "(self) -> 'xr.Dataset'"),
+    'CouplingGraph.check_against': ('method',
+        "(self, ahw, mhw, *, pairs: 'PairsTable | None' = None, overlap: 'OverlapTable | None' "
+        "= None, phases: 'CompoundPhase | None' = None, max_working_bytes: 'int' = 536870912, "
+        "tile_cells: 'int | None' = None) -> 'None'"),
+    'CouplingGraph.check_invariants': ('method', "(self) -> 'None'"),
+    'CouplingGraph.dataset': ('property', ''),
+    'CouplingGraph.edge_view': ('method', "(self, edge_number: 'int') -> 'xr.Dataset'"),
+    'CouplingGraph.from_dataset': ('classmethod',
+        "(cls, ds: 'xr.Dataset', *, copy: 'bool' = False) -> 'CouplingGraph'"),
+    'CouplingGraph.phase_link_status': ('property', ''),
+    'CouplingGraph.to_dataset': ('method', "(self) -> 'xr.Dataset'"),
+    'OverlapTable.cell_ids': ('method', "(self) -> 'np.ndarray'"),
+    'OverlapTable.check_invariants': ('method', "(self) -> 'None'"),
+    'OverlapTable.checksum': ('property', ''),
+    'OverlapTable.dataset': ('property', ''),
+    'OverlapTable.first_pieces': ('method', "(self) -> 'np.ndarray'"),
+    'OverlapTable.from_dataset': ('classmethod', "(cls, ds: 'xr.Dataset') -> 'OverlapTable'"),
+    'OverlapTable.locate': ('method',
+        "(self, source: 'XMask', target: 'XMask') -> 'tuple[np.ndarray, np.ndarray]'"),
+    'OverlapTable.min_coverage': ('property', ''),
+    'OverlapTable.n_cells': ('property', ''),
+    'OverlapTable.n_pieces': ('property', ''),
+    'OverlapTable.source_dims': ('property', ''),
+    'OverlapTable.target_dims': ('property', ''),
+    'OverlapTable.to_dataset': ('method', "(self) -> 'xr.Dataset'"),
+    'PairsTable.cell_keys': ('method', "(self) -> 'tuple[np.ndarray, np.ndarray]'"),
+    'PairsTable.check_invariants': ('method', "(self) -> 'None'"),
+    'PairsTable.checksum': ('property', ''),
+    'PairsTable.dataset': ('property', ''),
+    'PairsTable.from_dataset': ('classmethod', "(cls, ds: 'xr.Dataset') -> 'PairsTable'"),
+    'PairsTable.land_dims': ('property', ''),
+    'PairsTable.locate': ('method',
+        "(self, ahw: 'XMask', mhw: 'XMask') -> 'tuple[np.ndarray, np.ndarray]'"),
+    'PairsTable.max_distance_km': ('property', ''),
+    'PairsTable.n_pairs': ('property', ''),
+    'PairsTable.sea_dims': ('property', ''),
+    'PairsTable.to_dataset': ('method', "(self) -> 'xr.Dataset'"),
 }
 
 

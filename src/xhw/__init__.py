@@ -11,6 +11,10 @@ from importlib.metadata import version as _version
 from ._aggregate import aggregate_daily
 from ._baseline import BaselineResult, fit_baseline
 from ._catalog import EventCatalog
+from ._compound import CompoundPhase, build_compound_phases
+from ._compound_grid import OverlapTable, build_overlap_table
+from ._compound_pairs import PairsTable, build_nearest_sea_pairs
+from ._coupling import CouplingGraph, TrackedSide, build_coupling_graph
 from ._detect import detect, interpolate_gaps
 from ._errors import (
     CalendarNotSupportedError,
@@ -53,7 +57,9 @@ __all__ = [
     "BaselineSpec",
     "CalendarNotSupportedError",
     "CellMeasure",
+    "CompoundPhase",
     "CoordRoles",
+    "CouplingGraph",
     "CouplingSpec",
     "DailyComponent",
     "DefinitionSpec",
@@ -67,12 +73,15 @@ __all__ = [
     "NativeGrid",
     "NotSupportedError",
     "ObjectField",
+    "OverlapTable",
+    "PairsTable",
     "ProcessingStep",
     "Provenance",
     "RecipeStep",
     "SchemaError",
     "SourceRef",
     "SpatialRecipe",
+    "TrackedSide",
     "UnitsError",
     "ValidationError",
     "VerticalSpec",
@@ -83,8 +92,12 @@ __all__ = [
     "__version__",
     "aggregate_daily",
     "build_catalog",
+    "build_compound_phases",
+    "build_coupling_graph",
     "build_lineage",
+    "build_nearest_sea_pairs",
     "build_objects",
+    "build_overlap_table",
     "compare_objects",
     "detect",
     "fit_baseline",

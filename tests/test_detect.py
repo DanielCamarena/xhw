@@ -312,6 +312,21 @@ def test_detect_keeps_the_cf_bounds_of_the_spatial_coordinates():
     out.check_invariants()
 
 
+def test_the_column_reads_the_layer_edges_of_a_detected_mask():
+    """Without the bounds kept by detect the column refuses the mask; with them,
+    it reads the edges of the input."""
+    from xhw._compound_column import layer_bounds
+
+    fixture = ALL["F6"]()
+    base = constant_baseline(fixture.mask, threshold=12.0, reference=10.0)
+    top, bottom, _ = layer_bounds(run_detect(fixture.mask, base,
+                                             ds=with_cf_bounds(fixture.mask.dataset)))
+    np.testing.assert_array_equal(top, [0.0, 10.0])
+    np.testing.assert_array_equal(bottom, [10.0, 30.0])
+    with pytest.raises(xhw.ValidationError, match="CF bounds"):
+        layer_bounds(run_detect(fixture.mask, base))
+
+
 # --- consistency checks -----------------------------------------------------------------------
 
 def test_baseline_must_match_definition_and_units():

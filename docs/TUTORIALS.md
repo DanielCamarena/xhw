@@ -5,7 +5,8 @@
 Both tutorials generate their input, so they need no data files, credentials or network. Their
 notebooks contain **executed static figures and tables**, so they can be read on GitHub without
 Jupyter. Every notebook shows the principal xHW calls by stage; its paired script performs the
-same analysis. Shared local helpers handle the contracts ([profiles.py](../examples/profiles.py)),
+same analysis. Shared local helpers handle the contracts ([profiles.py](../examples/profiles.py);
+[Which settings do I choose?](../examples/README.md#you-decide-a-few-things-the-profile-fixes-the-rest)),
 synthetic inputs ([synthetic_data.py](../examples/synthetic_data.py)), reports ([_report.py](../examples/_report.py)) and Matplotlib
 figures ([plotting.py](../examples/plotting.py), documented in the [plotting guide](PLOTTING.md)).
 The real-data tutorials (OISST over Peru and the equatorial Pacific, OSTIA, ERA5 and GLORYS) are in the companion project

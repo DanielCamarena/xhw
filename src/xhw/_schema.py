@@ -44,6 +44,10 @@ SCHEMA_VERSIONS: dict[str, str] = {
     "ObjectField": "0.2",
     "LinkPolicy": "0.1",
     "LineageGraph": "0.2",
+    "CompoundPhase": "0.1",
+    "PairsTable": "0.1",
+    "OverlapTable": "0.1",
+    "CouplingGraph": "0.1",
 }
 
 #: Global `Conventions` attribute written on serialized datasets.

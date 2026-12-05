@@ -71,6 +71,11 @@ For cold spells, `marine_definition(cold=True)` uses the 10th percentile and the
 
 ## Your own daily file
 
+**[Before adapting this recipe, check which values you must supply](#you-decide-a-few-things-the-profile-fixes-the-rest)**:
+the grid (variable names, domain mask, cell area), the source (product, version, access date), the
+reference period, and `min_samples` when the reference is not 30 years. The 0.25° spacing, OISST
+source and 1991–2020 reference below are examples, not defaults.
+
 The recipe below fits a regular daily grid with `lat` and `lon` as dimensions, such as NOAA
 OISST v2.1: `sst(time, lat, lon)` in °C. A grid with `y`/`x` dimensions and 2-D latitude and
 longitude needs a `GridSpec` written out (see the [API](../docs/API.md#gridspec)). Run it from this
