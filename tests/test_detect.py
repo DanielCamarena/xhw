@@ -312,6 +312,19 @@ def test_detect_keeps_the_cf_bounds_of_the_spatial_coordinates():
     out.check_invariants()
 
 
+def test_detect_leaves_the_input_dataset_unchanged():
+    """Older xarray versions rewrite, while merging coordinates, the attributes of a coordinate
+    variable shared with the input (here the CF bounds of 'z'); the caller's dataset must keep
+    them."""
+    fixture = ALL["F6"]()
+    ds = with_cf_bounds(fixture.mask.dataset)
+    before = ds.copy(deep=True)
+    run_detect(fixture.mask, constant_baseline(fixture.mask, threshold=12.0, reference=10.0),
+               ds=ds)
+    xr.testing.assert_identical(ds, before)
+    assert ds["z"].attrs["bounds"] == "z_bnds"
+
+
 def test_the_column_reads_the_layer_edges_of_a_detected_mask():
     """Without the bounds kept by detect the column refuses the mask; with them,
     it reads the edges of the input."""

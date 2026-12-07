@@ -906,6 +906,16 @@ def test_the_table_round_trips_with_its_checksum():
     assert back.checksum == table.checksum == table_checksum(table.to_dataset())
 
 
+def test_a_timedelta_identifier_is_refused():
+    """Only the day counts of a CompoundPhase or CouplingGraph are read back from timedeltas;
+    a table column read as a timedelta is not an int64 column."""
+    ahw, mhw = std(T7_A, T7_M)
+    ds = build_overlap_table(ahw.mask, mhw.mask).to_dataset()
+    ds["piece_id"] = (ds["piece_id"].dims, ds["piece_id"].values.astype("timedelta64[D]"))
+    with pytest.raises(xhw.SchemaError, match="piece_id"):
+        OverlapTable.from_dataset(ds)
+
+
 # --- schema version of the table ---------------------------------------------------
 
 

@@ -224,6 +224,28 @@ def require(condition: bool, message: str, error: type[ValidationError] = Valida
         raise error(message)
 
 
+def integer_days(ds, names):
+    """`ds` with the day-count variables `names` back to integer days if xarray decoded them.
+
+    xHW writes counts of days as int64 with ``units: days``; older xarray versions decode such
+    a variable as a timedelta on reading by default. Only the variables in `names` that are
+    present and decoded are touched (and loaded): each must hold whole days (no NaT) and is
+    returned as int64 with ``units: days``. Any other variable is left as read, so a timedelta
+    where the schema expects something else is still refused by the product's validation."""
+    day = np.timedelta64(1, "D")
+    restored = {}
+    for name in names:
+        if name not in ds.data_vars or ds[name].dtype.kind != "m":
+            continue
+        values = np.asarray(ds[name].values)
+        require(not np.isnat(values).any()
+                and bool(np.all(values % day == np.timedelta64(0, "ns"))),
+                f"{name!r} must hold whole days", SchemaError)
+        restored[name] = (ds[name].dims, (values // day).astype(np.int64),
+                          {**ds[name].attrs, "units": "days"})
+    return ds.assign(restored) if restored else ds
+
+
 def check_choice(name: str, value: Any, allowed: tuple) -> None:
     if value not in allowed:
         raise ValidationError(f"{name}={value!r} is not one of {allowed}")

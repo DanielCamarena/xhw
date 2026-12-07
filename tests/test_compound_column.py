@@ -319,8 +319,8 @@ def test_a_shifted_horizontal_grid_is_refused():
 def test_round_trip_through_netcdf(tmp_path):
     result, _ = run(0.5)
     path = tmp_path / "column.nc"
-    result.to_dataset().to_netcdf(path)
-    with xr.open_dataset(path) as ds:
+    result.to_dataset().to_netcdf(path, engine="h5netcdf")
+    with xr.open_dataset(path, engine="h5netcdf") as ds:
         back = CompoundPhase.from_dataset(ds.load())
     back.check_invariants()
     assert back.coupling == result.coupling
@@ -478,8 +478,8 @@ def test_5b_binarizes_the_air_fraction_of_the_column(theta, expected):
 def test_5b_round_trip_through_netcdf(tmp_path):
     result, _, _ = run_grid()
     path = tmp_path / "column_grid.nc"
-    result.to_dataset().to_netcdf(path)
-    with xr.open_dataset(path) as ds:
+    result.to_dataset().to_netcdf(path, engine="h5netcdf")
+    with xr.open_dataset(path, engine="h5netcdf") as ds:
         back = CompoundPhase.from_dataset(ds.load())
     back.check_invariants()
     xr.testing.assert_identical(back.dataset, result.dataset)

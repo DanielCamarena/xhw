@@ -1935,8 +1935,8 @@ def test_tracked_measures_count_each_piece_day_once(name):
 def test_tracked_round_trip_through_netcdf(tmp_path):
     graph = tracked_build(TRACKED_REAL["f9r-gap"])
     path = tmp_path / "tracked.nc"
-    graph.to_dataset().to_netcdf(path)
-    with xr.open_dataset(path) as ds:
+    graph.to_dataset().to_netcdf(path, engine="h5netcdf")
+    with xr.open_dataset(path, engine="h5netcdf") as ds:
         back = CouplingGraph.from_dataset(ds.load())
     back.check_invariants()
     same_tables(graph, back)
@@ -2224,8 +2224,8 @@ def test_grid_tracked_round_trip_through_netcdf(tmp_path):
     case = F11_REAL["f11r-base"]
     graph = build_3b(case, phases=case.phases)
     path = tmp_path / "grid_tracked.nc"
-    graph.to_dataset().to_netcdf(path)
-    with xr.open_dataset(path) as ds:
+    graph.to_dataset().to_netcdf(path, engine="h5netcdf")
+    with xr.open_dataset(path, engine="h5netcdf") as ds:
         back = CouplingGraph.from_dataset(ds.load())
     back.check_invariants()
     same_tables(graph, back)
@@ -2531,8 +2531,8 @@ def test_tracked_column_check_against_and_netcdf(name, tmp_path):
         warnings.simplefilter("ignore", xhw.XHWDataQualityWarning)
         graph.check_against(side_input(case.a), side_input(case.m), overlap=case.overlap)
     path = tmp_path / "column_tracked.nc"
-    graph.to_dataset().to_netcdf(path)
-    with xr.open_dataset(path) as opened:
+    graph.to_dataset().to_netcdf(path, engine="h5netcdf")
+    with xr.open_dataset(path, engine="h5netcdf") as opened:
         back = CouplingGraph.from_dataset(opened.load())
     back.check_invariants()
     same_tables(graph, back)
@@ -3237,14 +3237,20 @@ def _six_configurations():
 @pytest.mark.parametrize("config", ["core_same_support", "coastal_pairs", "coupling_grid",
                                     "column_projection", "column_projection_5b", "tracked_side",
                                     "phase_links"])
-def test_the_public_graph_round_trips_through_netcdf_in_every_configuration(config, tmp_path):
+@pytest.mark.parametrize("decode_timedelta", [None, True])
+def test_the_public_graph_round_trips_through_netcdf_in_every_configuration(
+        config, decode_timedelta, tmp_path):
     """Write, read with the public ``xhw.CouplingGraph`` and compare the whole Dataset (tables,
-    coordinates, variable and global attributes), schema 0.1, invariants checked."""
+    coordinates, variable and global attributes), schema 0.1, invariants checked. Also read with
+    ``decode_timedelta=True``, the default of older xarray versions: the ``units: days``
+    variables come back as timedeltas and are read as the integer days written."""
     graph = _six_configurations()[config]
     assert isinstance(graph, xhw.CouplingGraph)
     path = tmp_path / f"{config}.nc"
-    graph.to_dataset().to_netcdf(path)
-    with xr.open_dataset(path) as ds:
+    graph.to_dataset().to_netcdf(path, engine="h5netcdf")
+    with xr.open_dataset(path, engine="h5netcdf", decode_timedelta=decode_timedelta) as ds:
+        if decode_timedelta and config == "tracked_side":
+            assert ds["node_bridged_days"].dtype.kind == "m"
         back = xhw.CouplingGraph.from_dataset(ds.load())
     back.check_invariants()
     assert back.schema_version == "0.1" and back.to_dataset().attrs["xhw_schema_version"] == "0.1"

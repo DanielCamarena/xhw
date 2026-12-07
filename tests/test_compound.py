@@ -565,14 +565,49 @@ def test_round_trip_through_a_dataset(name):
 
 
 @pytest.mark.parametrize("name", ["a", "b", "g"])
-def test_round_trip_through_netcdf(name, tmp_path):
+@pytest.mark.parametrize("decode_timedelta", [None, True])
+def test_round_trip_through_netcdf(name, decode_timedelta, tmp_path):
+    """Also read with ``decode_timedelta=True``, the default of older xarray versions: the
+    ``units: days`` columns come back as timedeltas and are read as the integer days written."""
     result = run(CASES[name])
     path = tmp_path / "phases.nc"
     result.to_dataset().to_netcdf(path, engine="h5netcdf")
-    with xr.open_dataset(path, engine="h5netcdf") as opened:
+    with xr.open_dataset(path, engine="h5netcdf", decode_timedelta=decode_timedelta) as opened:
+        if decode_timedelta:
+            assert opened["relation_lag_start_days"].dtype.kind == "m"
         back = CompoundPhase.from_dataset(opened.load())
     back.check_invariants()
     same(back, result)
+    lag = "relation_lag_start_days"
+    assert back.dataset[lag].dtype == np.int64
+    assert back.dataset[lag].attrs == result.dataset[lag].attrs
+
+
+def test_a_decoded_days_column_with_a_fraction_of_a_day_is_refused(tmp_path):
+    result = run(CASES["a"])
+    path = tmp_path / "phases.nc"
+    result.to_dataset().to_netcdf(path, engine="h5netcdf")
+    with xr.open_dataset(path, engine="h5netcdf", decode_timedelta=True) as opened:
+        ds = opened.load()
+    ds["relation_lag_start_days"] = ds["relation_lag_start_days"] + np.timedelta64(12, "h")
+    with pytest.raises(xhw.SchemaError, match="whole days"):
+        CompoundPhase.from_dataset(ds)
+
+
+def test_only_the_declared_day_counts_are_converted():
+    """A variable outside the schema's day counts is left as read: not converted, and not
+    computed (a lazy auxiliary variable whose task fails stays untouched)."""
+    dask = pytest.importorskip("dask")
+    import dask.array as darr
+
+    def fail():
+        raise RuntimeError("the auxiliary variable was computed")
+
+    ds = run(CASES["a"]).to_dataset()
+    ds["auxiliary_lag"] = ("auxiliary", darr.from_delayed(
+        dask.delayed(fail)(), shape=(3,), dtype="timedelta64[ns]"))
+    back = CompoundPhase.from_dataset(ds)
+    assert back.dataset["auxiliary_lag"].dtype.kind == "m"
 
 
 def test_surface_round_trip_through_netcdf(tmp_path):

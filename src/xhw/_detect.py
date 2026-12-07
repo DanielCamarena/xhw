@@ -239,6 +239,11 @@ def detect(ds: xr.Dataset, *, variable: str | tuple[str, ...], grid: GridSpec,
     always implies a finite temperature.
     """
     require(isinstance(ds, xr.Dataset), "expected an xarray.Dataset")
+    # older xarray versions, merging coordinates, may rewrite the attributes of a coordinate
+    # variable shared with the input: detect works on a shallow copy, so that the caller's
+    # dataset is never modified, and reads the CF bounds attributes before any computation
+    ds = ds.copy(deep=False)
+    cf_bounds = {name: ds[name].attrs.get("bounds") for name in ds.coords}
     require(isinstance(baseline_result, BaselineResult), "baseline_result must be a BaselineResult")
     require(baseline_result.definition_id == definition.spec_id,
             "baseline_result was fitted for a different DefinitionSpec")
@@ -342,15 +347,21 @@ def detect(ds: xr.Dataset, *, variable: str | tuple[str, ...], grid: GridSpec,
             out[name] = ds[name]
     # CF bounds of the spatial coordinates (cell edges): kept so that the 'bounds' attribute the
     # coordinates carry into the mask names a variable that exists. Bounds along time are not
-    # copied: the mask's time axis may be a daily aggregate of the input's.
-    for coord in list(out.coords.values()):
-        bounds = coord.attrs.get("bounds")
+    # copied: the mask's time axis may be a daily aggregate of the input's. The attribute is the
+    # one the input coordinate had on entry; if the computation lost it (see the shallow copy
+    # above), it is put back on the mask's coordinate.
+    for name in list(out.coords):
+        bounds = cf_bounds.get(name) or out[name].attrs.get("bounds")
         if (isinstance(bounds, str) and bounds in ds.variables and bounds not in out.variables
                 and tdim not in ds[bounds].dims):
             if bounds in ds.coords:
                 out = out.assign_coords({bounds: ds[bounds]})
             else:
                 out[bounds] = ds[bounds]
+            if out[name].attrs.get("bounds") != bounds:
+                coord = out[name].variable.copy(deep=False)
+                coord.attrs = {**coord.attrs, "bounds": bounds}
+                out = out.assign_coords({name: coord})
     if provenance is None:
         steps = list(daily)
         if "filled" in ds and _STEP_ATTR in ds["filled"].attrs:

@@ -3,9 +3,11 @@
 
 """GridSpec.check: time axis, calendar, coordinates, periodicity, domain and measures."""
 
+import warnings
+
 import numpy as np
-import pandas as pd
 import pytest
+import xarray as xr
 from _fixtures import f4_line, f5_surface, f6_volume, grid, surface_grid
 
 import xhw
@@ -65,8 +67,20 @@ def test_non_datetime_time_rejected():
         surface_grid().check(ds)
 
 
-@pytest.mark.skipif(int(pd.__version__.split(".")[0]) < 2,
-                    reason="pandas 1 cannot hold dates before 1677 in its time index")
+def _holds_dates_before_1677() -> bool:
+    """Whether this pandas and xarray hold a time index before 1677 (pandas 1 and xarray
+    before 2025.1.2 force nanoseconds, which cannot)."""
+    try:
+        with warnings.catch_warnings():          # at collection, before any test runs
+            warnings.simplefilter("ignore")
+            xr.Dataset(coords={"time": np.array(["1500-01-01"], "datetime64[s]")})
+    except (ValueError, OverflowError):          # pandas OutOfBoundsDatetime is a ValueError
+        return False
+    return True
+
+
+@pytest.mark.skipif(not _holds_dates_before_1677(),
+                    reason="this pandas or xarray cannot hold dates before 1677 in a time index")
 def test_dates_before_gregorian_reform_rejected():
     ds = surface_ds()
     times = np.arange(np.datetime64("1500-01-01"), np.datetime64("1500-01-07")).astype(

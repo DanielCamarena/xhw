@@ -321,9 +321,9 @@ atmospheric side) reached a resident peak of 3.7 GiB with both masks; build time
 import xarray as xr
 import xhw
 
-phases.to_dataset().to_netcdf("phases.nc")
-graph.to_dataset().to_netcdf("graph.nc")
-restored = xhw.CouplingGraph.from_dataset(xr.open_dataset("graph.nc"))
+phases.to_dataset().to_netcdf("phases.nc", engine="h5netcdf")     # NetCDF-4 (or "netcdf4"), see API.md
+graph.to_dataset().to_netcdf("graph.nc", engine="h5netcdf")
+restored = xhw.CouplingGraph.from_dataset(xr.open_dataset("graph.nc", engine="h5netcdf"))
 restored.check_invariants()
 restored.check_against((ahw_mask, ahw_catalog), (mhw_mask, mhw_catalog))
 ```

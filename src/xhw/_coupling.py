@@ -69,6 +69,7 @@ from ._schema import (
     canonical_json,
     check_choice,
     check_serializable_attrs,
+    integer_days,
     is_int,
     is_number,
     parse_version,
@@ -105,6 +106,8 @@ WINDOW_END_BIT = 2                  # censor_reason bit of the catalog (window_e
 _UNBOUNDED = 1 << 40                # slack of a censored end at the edge of the source
 
 
+#: int64 day counts (``units: days``) of the schema, which older xarray decodes as timedeltas
+_DAY_COUNTS = ("node_bridged_days", "node_open_days_left", "node_open_days_right")
 _FIELD_ATTRS = (
     "Conventions", "xhw_schema", "xhw_schema_version", "xhw_coupling", "xhw_grid_a", "xhw_grid_m",
     "xhw_definition_a", "xhw_definition_m", "xhw_baseline_a", "xhw_baseline_m", "xhw_provenance",
@@ -1595,6 +1598,7 @@ class CouplingGraph:
         the Specs are enforced)."""
         require(isinstance(ds, xr.Dataset), "expected an xarray.Dataset")
         check_entity(ds, "CouplingGraph")
+        ds = integer_days(ds, _DAY_COUNTS)
         for name in (*_FIELD_ATTRS[3:], *_OTHER_ATTRS):
             require(name in ds.attrs, f"serialized attribute {name!r} is missing", SchemaError)
         coupling = CouplingSpec.from_dict(load_attr_json(ds, "xhw_coupling"))

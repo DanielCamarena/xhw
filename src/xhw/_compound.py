@@ -80,6 +80,7 @@ from ._schema import (
     SCHEMA_VERSIONS,
     check_choice,
     check_serializable_attrs,
+    integer_days,
     is_number,
     require,
 )
@@ -122,6 +123,10 @@ SIDE_MEANINGS = "atmospheric marine"
 #: event peak position when the catalog and the mask give none (a shifted peak may be -1)
 NO_PEAK_POS = np.iinfo(np.int64).min
 #: attributes specific to a ``coastal_pairs`` result
+#: int64 day counts (``units: days``) of the schema, which older xarray decodes as timedeltas
+_DAY_COUNTS = ("phase_duration_days", "relation_lag_start_days", "relation_lag_start_aligned_days",
+               "relation_concurrent_days", "parent_active_days", "parent_concurrent_days",
+               "source_active_days", "source_concurrent_days")
 _PAIR_ATTRS = ("pairs_checksum", "time_matching", "day_shift_days", "on_day_definition_mismatch")
 #: attributes specific to a ``coupling_grid`` result
 _GRID_ATTRS = ("grid_checksum", "grid_binarization_threshold", "grid_tolerance",
@@ -587,6 +592,7 @@ class CompoundPhase:
         """Read a dataset produced by `to_dataset` (schema policy and ids are enforced)."""
         require(isinstance(ds, xr.Dataset), "expected an xarray.Dataset")
         check_entity(ds, "CompoundPhase")
+        ds = integer_days(ds, _DAY_COUNTS)
         for name in _FIELD_ATTRS[3:]:
             require(name in ds.attrs, f"serialized attribute {name!r} is missing", SchemaError)
         coupling = CouplingSpec.from_dict(load_attr_json(ds, "xhw_coupling"))

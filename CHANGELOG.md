@@ -46,6 +46,14 @@ The results are descriptive: they test no significance and imply no causation.
 
 - `CouplingSpec` stores `min_phase_days` and `lag_window_days` as Python integers when it
   receives NumPy integers; the `spec_id` does not change.
+- **`detect` no longer modifies its input with older xarray.** With xarray versions before
+  2026, merging coordinates could rewrite the attributes of a coordinate the result shared
+  with the input, so `detect` cleared, for example, the CF `bounds` of the input's depth and
+  the mask lost the layer edges. `detect` now works on a shallow copy and keeps the bounds.
+- **Saving products: write NetCDF-4.** The [API reference](docs/API.md) now says to pass
+  `engine="h5netcdf"` (or `"netcdf4"`). Without an engine, xarray may write NETCDF3 through
+  SciPy, which has no `uint8` or `int64`, and `from_dataset` then rejects the file. This
+  applies to every product, not only to the new ones; the code does not change.
 
 ## 0.1.1
 
