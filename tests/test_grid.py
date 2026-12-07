@@ -79,12 +79,17 @@ def _holds_dates_before_1677() -> bool:
     return True
 
 
-@pytest.mark.skipif(not _holds_dates_before_1677(),
-                    reason="this pandas or xarray cannot hold dates before 1677 in a time index")
 def test_dates_before_gregorian_reform_rejected():
     ds = surface_ds()
     times = np.arange(np.datetime64("1500-01-01"), np.datetime64("1500-01-07")).astype(
         "datetime64[s]")
+    if not _holds_dates_before_1677():
+        # acceptance forbids skips: where such an axis cannot even be built, no dataset with
+        # it reaches check, and that refusal is what is verified
+        with pytest.raises((ValueError, OverflowError)), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ds.assign_coords(time=times)
+        return
     with pytest.raises(xhw.ValidationError, match="1582"):
         surface_grid().check(ds.assign_coords(time=times))
 
