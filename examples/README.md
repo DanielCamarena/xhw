@@ -79,7 +79,8 @@ source and 1991–2020 reference below are examples, not defaults.
 The recipe below fits a regular daily grid with `lat` and `lon` as dimensions, such as NOAA
 OISST v2.1: `sst(time, lat, lon)` in °C. A grid with `y`/`x` dimensions and 2-D latitude and
 longitude needs a `GridSpec` written out (see the [API](../docs/API.md#gridspec)). Run it from this
-folder, or put `profiles.py` where Python can import it.
+folder, or put `profiles.py` where Python can import it. Opening a NetCDF-4 file needs
+`h5netcdf[h5py]` or `netCDF4`, which the core installation does not include.
 
 ```python
 import numpy as np

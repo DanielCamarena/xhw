@@ -13,6 +13,11 @@ license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.13"
 dependencies = ["numpy>=2.2", "scipy>=1.16", "xarray>=2025.1", "pandas>=2.3"]
 
+[project.urls]
+Repository = "https://github.com/DanielCamarena/xhw"
+Documentation = "https://github.com/DanielCamarena/xhw/tree/main/docs"
+Changelog = "https://github.com/DanielCamarena/xhw/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 parallel = ["dask[array]>=2025.1"]
 dynamic = ["scipy>=1.16", "statsmodels>=0.15", "pygam>=0.12; python_version < '3.15'"]

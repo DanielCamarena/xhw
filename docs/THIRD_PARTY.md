@@ -31,7 +31,7 @@ distributed. marEx labeling comparisons use its structured labeling call; merge
 comparisons use overlap 0.5, nearest-neighbour partitioning and no temporal/spatial
 filling. Known differences are described in [validation](VALIDATION.md).
 
-Core dependencies are NumPy, xarray and SciPy, installed separately, not vendored.
+Core dependencies are NumPy, SciPy, xarray and pandas, installed separately, not vendored.
 Dask is optional. statsmodels (BSD-3-Clause) and pygam (Apache-2.0) provide optional
 dynamic engines. pytest, Ruff and h5netcdf/h5py support development and validation.
 Licenses observed from dependency metadata are distinct from a full file-by-file

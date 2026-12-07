@@ -2907,7 +2907,8 @@ def build_coupling_graph(ahw, mhw, coupling: CouplingSpec, *, window=None,
     else:
         dims_m = dims_a if rule == "same_support" else mask_m.grid.spatial_dims
     cells_a = int(np.prod([mask_a.dataset.sizes[d] for d in dims_a]))
-    cells_m = int(np.prod([mask_m.dataset.sizes[d] for d in dims_m]))
+    # its own dims: that both masks share theirs is only checked below
+    cells_m = int(np.prod([mask_m.dataset.sizes[d] for d in mask_m.grid.spatial_dims]))
     n_pieces = int(overlap.dataset.sizes.get("piece", 0)) if gridded else 0
     n_units_max = (int(pairs.dataset.sizes.get("pair", 0)) if coastal
                    else n_pieces if gridded else cells_a)
@@ -2927,7 +2928,7 @@ def build_coupling_graph(ahw, mhw, coupling: CouplingSpec, *, window=None,
         parts["grid_states"] = (_SIDE_CELL_DAY_BYTES * T * cells_a + _REMAP_UNIT_DAY_BYTES * T
                                 * band_units + _REMAP_BLOCK_BYTES * min(T * n_pieces, 4_000_000))
     if columned:      # voxel states (_side) and projected states for every column
-        columns = int(np.prod([mask_m.dataset.sizes[d] for d in hdims]))
+        columns = int(np.prod([mask_m.dataset.sizes[d] for d in mask_m.grid.spatial_dims[1:]]))
         parts["column_states"] = (_SIDE_CELL_DAY_BYTES * T * cells_m
                                   + _COLUMN_DAY_BYTES * T * columns
                                   + _REMAP_BLOCK_BYTES * min(T * cells_m, 4_000_000)

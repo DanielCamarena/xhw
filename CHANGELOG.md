@@ -13,8 +13,8 @@ the existing products do not change; files written by 0.1.x read the same.
 ### Added
 
 - **Concurrent phases.** `build_compound_phases` returns a `CompoundPhase`: the daily state
-  of each side, the runs of days where both are present (phases), and the relation of every
-  phase with its two parent events, with the lag. Four spatial rules: the same cells
+  of each side, the runs of days where both are present (phases), and the relations of every
+  phase, one per pair of parent events, with the lag. Four spatial rules: the same cells
   (`same_support`), coastal land-sea pairs (`coastal_pairs`), two different regular grids
   (`coupling_grid`) and water columns of a marine volume (`column_projection`).
 - **Association graph.** `build_coupling_graph` returns a `CouplingGraph` with one node per
@@ -54,6 +54,13 @@ The results are descriptive: they test no significance and imply no causation.
   `engine="h5netcdf"` (or `"netcdf4"`). Without an engine, xarray may write NETCDF3 through
   SciPy, which has no `uint8` or `int64`, and `from_dataset` then rejects the file. This
   applies to every product, not only to the new ones; the code does not change.
+- The source distribution includes this changelog, and the package metadata the project links.
+
+### Schema versions
+
+The four new products start at schema 0.1: `CompoundPhase`, `CouplingGraph`, `PairsTable` and
+`OverlapTable`. Every other entity keeps the version it had in 0.1.0, listed in
+[its table](#schema-versions-1).
 
 ## 0.1.1
 

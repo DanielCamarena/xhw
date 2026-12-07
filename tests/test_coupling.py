@@ -444,6 +444,31 @@ def test_a_mask_first_recipe_is_refused():
                                                       max_separation_days=None))
 
 
+def with_renamed_y(side):
+    """The same side with the dimension ``y`` named ``yy``."""
+    mask, cat = side
+    grid = dataclasses.replace(mask.grid, spatial_dims=tuple(
+        "yy" if d == "y" else d for d in mask.grid.spatial_dims))
+    moved = xhw.XMask.from_dataset(mask.dataset.rename(y="yy"), grid=grid,
+                                   definition=mask.definition, baseline=mask.baseline,
+                                   provenance=mask.provenance)
+    return moved, xhw.EventCatalog.from_dataset(
+        cat.dataset.rename(index_y="index_yy"), mask=moved, granularity=cat.granularity,
+        analysis_mode=cat.analysis_mode, provenance=cat.provenance)
+
+
+def test_sides_with_other_dimension_names_are_refused_with_the_reason():
+    """The memory estimate runs before the support check and must not assume shared dims."""
+    case = CASES["f1-s1"]
+    ahw, mhw = inputs(case)
+    with pytest.raises(ValidationError, match="same spatial dimensions"):
+        build_coupling_graph(ahw, with_renamed_y(mhw), coupling_spec(case))
+    case = COLUMN["real-c-base"]
+    ahw, mhw = grid_inputs(case)
+    with pytest.raises(ValidationError, match="dim"):
+        build_coupling_graph(ahw, with_renamed_y(mhw), col_spec(case), tolerance=case.epsilon)
+
+
 def test_a_column_without_its_declared_options_is_refused():
     """A column needs an explicit threshold, minimum vertical coverage and tolerance."""
     case = CASES["f1-s1"]

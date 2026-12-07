@@ -351,7 +351,9 @@ def detect(ds: xr.Dataset, *, variable: str | tuple[str, ...], grid: GridSpec,
     # one the input coordinate had on entry; if the computation lost it (see the shallow copy
     # above), it is put back on the mask's coordinate.
     for name in list(out.coords):
-        bounds = cf_bounds.get(name) or out[name].attrs.get("bounds")
+        bounds = cf_bounds.get(name)
+        if not isinstance(bounds, str):          # absent, or an attribute that names no variable
+            bounds = out[name].attrs.get("bounds")
         if (isinstance(bounds, str) and bounds in ds.variables and bounds not in out.variables
                 and tdim not in ds[bounds].dims):
             if bounds in ds.coords:

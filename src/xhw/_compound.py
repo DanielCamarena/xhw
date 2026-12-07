@@ -122,11 +122,11 @@ POSITION_MEANINGS = "before_anomaly_peak spans_anomaly_peak after_anomaly_peak u
 SIDE_MEANINGS = "atmospheric marine"
 #: event peak position when the catalog and the mask give none (a shifted peak may be -1)
 NO_PEAK_POS = np.iinfo(np.int64).min
-#: attributes specific to a ``coastal_pairs`` result
 #: int64 day counts (``units: days``) of the schema, which older xarray decodes as timedeltas
 _DAY_COUNTS = ("phase_duration_days", "relation_lag_start_days", "relation_lag_start_aligned_days",
                "relation_concurrent_days", "parent_active_days", "parent_concurrent_days",
                "source_active_days", "source_concurrent_days")
+#: attributes specific to a ``coastal_pairs`` result
 _PAIR_ATTRS = ("pairs_checksum", "time_matching", "day_shift_days", "on_day_definition_mismatch")
 #: attributes specific to a ``coupling_grid`` result
 _GRID_ATTRS = ("grid_checksum", "grid_binarization_threshold", "grid_tolerance",
@@ -141,6 +141,17 @@ _GRID_PARENT = ("parent_piece_area_km2", "parent_area_time_numerator_km2_day",
 _GRID_TOTALS = ("total_cell_days_both", "total_area_days_both_binarized_km2_day",
                 "total_area_days_both_exact_km2_day", "total_area_time_evaluable_km2_day",
                 "total_area_time_not_evaluable_km2_day")
+#: dtypes of the table columns that are not int64 (nor an area, a volume or a fraction: float64)
+_COLUMN_DTYPES = {
+    **dict.fromkeys(("phase_number", "relation_phase"), "int32"),
+    **dict.fromkeys(("phase_status", "relation_status", "relation_peak_position_a",
+                     "relation_peak_position_m", "parent_side", "parent_class", "source_side"),
+                    "int8"),
+    **dict.fromkeys(("phase_left_censored", "phase_right_censored", "relation_lag_in_window",
+                     "relation_lag_uncertain", "parent_censored", "parent_qualified",
+                     "source_censored"), "bool"),
+    **dict.fromkeys(("phase_start", "phase_end", "relation_start_a", "relation_start_m",
+                     "parent_start", "parent_end", "source_start", "source_end"), "datetime64")}
 #: tolerance of the float32 fraction against the thresholds, and of the saved areas
 _F32_TOL = 1e-6
 ONE_DAY = np.timedelta64(1, "D")
@@ -284,6 +295,14 @@ def _check_geometry(a: XMask, b: XMask) -> str:
             "The evidence actually used is recorded in geometry_evidence.",
             XHWDataQualityWarning, stacklevel=4)
     return "centres_only" if len(used) == 1 else "+".join(used)
+
+
+def _column_dtype(name: str) -> str:
+    """Dtype of a table column of the schema (the index of a dimension may have any name)."""
+    if name in _COLUMN_DTYPES or "_index_" in name:
+        return _COLUMN_DTYPES.get(name, "int64")
+    measure = any(part in name for part in ("_area_", "_volume_", "_fraction_"))
+    return "float64" if measure else "int64"
 
 
 def _check_same_support(a: XMask, b: XMask) -> str:
@@ -615,6 +634,10 @@ class CompoundPhase:
             check_stored_id(ds, f"baseline_id_{side}", baseline)
             specs[f"definition_{side}"], specs[f"baseline_{side}"] = definition, baseline
         check_stored_id(ds, "coupling_id", coupling)
+        for name in ("membership_basis", "min_phase_days"):      # copies of CouplingSpec fields
+            require(np.array_equal(ds.attrs[name], getattr(coupling, name)),
+                    f"serialized attribute {name!r} ({ds.attrs[name]!r}) contradicts the "
+                    f"CouplingSpec ({getattr(coupling, name)!r})", SchemaError)
         provenance = Provenance.from_dict(load_attr_json(ds, "xhw_provenance"))
         ds = _with_table_version(ds, coupling)
         return cls._make(
@@ -729,6 +752,14 @@ class CompoundPhase:
         require("phase_id" in ds.data_vars and ds["phase_id"].dims == dims
                 and ds["phase_id"].dtype == np.int32,
                 f"'phase_id' must be int32 with dims {dims}")
+        times = ds[g.time_dim].values
+        require(times.size > 0 and times.dtype.kind == "M" and not np.isnat(times).any(),
+                f"{g.time_dim!r} must hold dates", SchemaError)
+        for name, value, day in (("window_start", self.window_start, times[0]),
+                                 ("window_end", self.window_end, times[-1])):
+            expected = str(np.datetime_as_string(day, unit="s"))
+            require(isinstance(value, str) and value == expected,
+                    f"{name} is {value!r}, but the time axis gives {expected!r}", SchemaError)
         for name in _COUNT_VARS:
             require(name in ds.data_vars and ds[name].dims == sp
                     and ds[name].dtype == np.int64,
@@ -827,6 +858,10 @@ class CompoundPhase:
             for name in names:
                 require(name in ds.data_vars and ds[name].dims == (dim,),
                         f"table variable {name!r} is missing or not along {dim!r}")
+                expected, dtype = _column_dtype(name), ds[name].dtype
+                require(dtype.kind == "M" if expected == "datetime64" else dtype == expected,
+                        f"table variable {name!r} has dtype {dtype}, expected {expected}",
+                        SchemaError)
         check_serializable_attrs("dataset", ds.attrs)
         for name, var in ds.variables.items():
             check_serializable_attrs(f"variable {name!r}", var.attrs)

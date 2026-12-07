@@ -298,7 +298,7 @@ page for each task. The main guides:
 | [Objects and genealogy](https://github.com/DanielCamarena/xhw/blob/main/docs/OBJECTS.md) | Build patches, track them and read the lineage graph |
 | [Metrics](https://github.com/DanielCamarena/xhw/blob/main/docs/METRICS.md) · [Plotting](https://github.com/DanielCamarena/xhw/blob/main/docs/PLOTTING.md) | Compute tables and draw figures |
 | [Data](https://github.com/DanielCamarena/xhw/blob/main/docs/DATA.md) · [Tutorials](https://github.com/DanielCamarena/xhw/blob/main/docs/TUTORIALS.md) | Prepare your inputs and run the two synthetic tutorials |
-| [API reference](https://github.com/DanielCamarena/xhw/blob/main/docs/API.md) | Look up all 44 public names |
+| [API reference](https://github.com/DanielCamarena/xhw/blob/main/docs/API.md) | Look up all 53 public names |
 | [Changelog](https://github.com/DanielCamarena/xhw/blob/main/CHANGELOG.md) | See what changed between versions before upgrading |
 | [Scientific contract](https://github.com/DanielCamarena/xhw/blob/main/docs/SCIENTIFIC_CONTRACT.md) · [Validation](https://github.com/DanielCamarena/xhw/blob/main/docs/VALIDATION.md) · [Reproducibility](https://github.com/DanielCamarena/xhw/blob/main/docs/REPRODUCIBILITY.md) | Check limits, evidence and recorded runs |
 

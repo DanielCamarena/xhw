@@ -223,8 +223,9 @@ coupling = xhw.CouplingSpec(
 graph = xhw.build_coupling_graph((ahw_mask, ahw_catalog), (mhw_mask, mhw_catalog), coupling)
 graph.check_invariants()
 edges = graph.dataset[["edge_association_type", "edge_lag_start_days", "edge_separation_days"]]
-if graph.dataset.sizes["edge"]:                  # a valid graph may have no edge
-    first = graph.edge_view(int(graph.dataset.edge_number.values[0]))
+accepted = graph.dataset.edge_number.values[graph.dataset.edge_status.values == 0]
+if accepted.size:                  # a graph may have no edge, or only pending ones (status 1)
+    first = graph.edge_view(int(accepted[0]))
 ```
 
 Pass a compatible `CompoundPhase` as `phases=` to link each concurrence to the phases that
@@ -317,11 +318,15 @@ atmospheric side) reached a resident peak of 3.7 GiB with both masks; build time
 
 ## Save, read and check
 
+Products are saved as NetCDF-4, which needs a package that the core installation does not
+include: `python -m pip install "h5netcdf[h5py]"`, or `netCDF4` with `engine="netcdf4"` (see
+the [API reference](API.md)).
+
 ```python
 import xarray as xr
 import xhw
 
-phases.to_dataset().to_netcdf("phases.nc", engine="h5netcdf")     # NetCDF-4 (or "netcdf4"), see API.md
+phases.to_dataset().to_netcdf("phases.nc", engine="h5netcdf")
 graph.to_dataset().to_netcdf("graph.nc", engine="h5netcdf")
 restored = xhw.CouplingGraph.from_dataset(xr.open_dataset("graph.nc", engine="h5netcdf"))
 restored.check_invariants()

@@ -312,6 +312,19 @@ def test_detect_keeps_the_cf_bounds_of_the_spatial_coordinates():
     out.check_invariants()
 
 
+def test_a_bounds_attribute_that_is_not_a_name_is_ignored():
+    """Some files keep the edges themselves in the attribute: it names no variable to copy."""
+    fixture = ALL["F6"]()
+    base = constant_baseline(fixture.mask, threshold=12.0, reference=10.0)
+    ds = fixture.mask.dataset
+    ds["z"] = ds["z"].assign_attrs(bounds=np.array([0.0, 10.0]))
+    mask = run_detect(fixture.mask, base, ds=ds)
+    mask.check_invariants()
+    plain = run_detect(fixture.mask, base)
+    np.testing.assert_array_equal(mask.dataset["event_membership"].values,
+                                  plain.dataset["event_membership"].values)
+
+
 def test_detect_leaves_the_input_dataset_unchanged():
     """Older xarray versions rewrite, while merging coordinates, the attributes of a coordinate
     variable shared with the input (here the CF bounds of 'z'); the caller's dataset must keep

@@ -594,6 +594,36 @@ def test_a_decoded_days_column_with_a_fraction_of_a_day_is_refused(tmp_path):
         CompoundPhase.from_dataset(ds)
 
 
+@pytest.mark.parametrize("name,value", [
+    ("window_start", "2030-01-01T00:00:00"), ("window_end", "2030-01-01T00:00:00"),
+    ("window_start", ["2000-01-01T00:00:00", "2000-01-01T00:00:00"]),
+    ("min_phase_days", 99), ("membership_basis", "exceedance")])
+def test_a_stored_attribute_that_contradicts_the_product_is_refused(name, value):
+    ds = run(CASES["a"]).to_dataset()
+    assert ds.attrs[name] != value
+    ds.attrs[name] = value
+    with pytest.raises(xhw.SchemaError, match=name):
+        CompoundPhase.from_dataset(ds)
+
+
+def test_a_time_axis_without_dates_is_refused():
+    ds = run(CASES["a"]).to_dataset()
+    ds = ds.assign_coords(time=np.full(ds.sizes["time"], np.datetime64("NaT", "ns")))
+    ds.attrs.update(window_start="NaT", window_end="NaT")
+    with pytest.raises(xhw.SchemaError, match="must hold dates"):
+        CompoundPhase.from_dataset(ds)
+
+
+@pytest.mark.parametrize("name,dtype", [
+    ("phase_duration_days", "float64"), ("phase_number", "int64"), ("phase_status", "int32"),
+    ("relation_lag_in_window", "int8"), ("parent_event_id", "int32"), ("parent_start", "int64")])
+def test_a_table_column_of_another_dtype_is_refused(name, dtype):
+    ds = run(CASES["a"]).to_dataset()
+    ds[name] = ds[name].astype(dtype)
+    with pytest.raises(xhw.SchemaError, match=f"{name}.*expected"):
+        CompoundPhase.from_dataset(ds)
+
+
 def test_only_the_declared_day_counts_are_converted():
     """A variable outside the schema's day counts is left as read: not converted, and not
     computed (a lazy auxiliary variable whose task fails stays untouched)."""

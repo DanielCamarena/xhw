@@ -11,7 +11,7 @@ generates its input, so nothing here needs a data file or a network connection.
 ```python
 from pathlib import Path
 import hashlib
-import xarray as xr
+import xarray as xr   # a NetCDF-4 file also needs h5netcdf[h5py] or netCDF4 installed
 import xhw
 
 path = Path("data/my_temperature.nc")

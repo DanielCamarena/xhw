@@ -205,7 +205,7 @@ phases.check_invariants()
 xhw.build_coupling_graph(ahw, mhw, coupling: 'CouplingSpec', *, window=None, pairs: 'PairsTable | None' = None, overlap: 'OverlapTable | None' = None, tolerance: 'float | None' = None, phases: 'CompoundPhase | None' = None, provenance: 'Provenance | None' = None, time_matching: 'str | None' = None, on_day_definition_mismatch: 'str' = 'warn', max_working_bytes: 'int' = 536870912, tile_cells: 'int | None' = None) -> 'CouplingGraph'
 ```
 
-Event-first association graph (`event_first`, `max_separation_days` required). Each side is an `(XMask, EventCatalog)` tuple with a `point_temporal` catalog or a `TrackedSide`. Edges are concurrences and precedences with at most `max_separation_days` days strictly between; `lag_window_days` only sets `edge_lag_in_window`. A precedence that a censored end leaves open is `pending`; every node gets a search status. `phases` optionally links concurrences to a compatible CompoundPhase. Stops with `MemoryError` before exceeding `max_working_bytes` (an estimate); `tile_cells` bands the coupling_grid build with an identical result. Eager. Descriptive only: association and precedence are not causation.
+Event-first association graph (`event_first`, `max_separation_days` required). Each side is an `(XMask, EventCatalog)` tuple with a `point_temporal` catalog or a `TrackedSide`. Edges are concurrences and precedences with at most `max_separation_days` days strictly between; `lag_window_days` only sets `edge_lag_in_window`. A precedence that a censored start or end leaves open is `pending`: the limit then applies to the separations still possible, so its observed `edge_separation_days` may be larger; every node gets a search status. `phases` optionally links concurrences to a compatible CompoundPhase. Stops with `MemoryError` before exceeding `max_working_bytes` (an estimate); `tile_cells` bands the coupling_grid build with an identical result. Eager. Descriptive only: association and precedence are not causation.
 
 ```python
 graph = xhw.build_coupling_graph((ahw_mask, ahw_catalog), (mhw_mask, mhw_catalog), coupling)
@@ -272,7 +272,9 @@ xhw.CouplingGraph(_dataset: 'xr.Dataset', coupling: 'CouplingSpec', grid_a: 'Gri
 Result of `build_coupling_graph`: tables along `node`, `edge`, `witness` and `edge_phase`. Edges are stored as (A, M) pairs; the direction of a precedence is in `edge_association_type`. `check_against` rebuilds the graph from its sources and compares every table. `edge_view` returns one edge with its nodes, witnesses and phase links. Schema 0.1.
 
 ```python
-edge = graph.edge_view(int(graph.dataset.edge_number.values[0]))
+accepted = graph.dataset.edge_number.values[graph.dataset.edge_status.values == 0]
+if accepted.size:                            # a pending or missing edge raises ValidationError
+    edge = graph.edge_view(int(accepted[0]))
 graph.check_against((ahw_mask, ahw_catalog), (mhw_mask, mhw_catalog))
 ```
 
