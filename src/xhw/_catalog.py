@@ -443,13 +443,16 @@ class EventCatalog:
                 and np.datetime64(self.window_end, "ns") == times[-1],
                 "catalog window differs from the mask time range")
         expected = {(r.loc, r.start, r.end): r.fields for r in event_rows(mask, self.analysis_mode)}
-        position = {t: i for i, t in enumerate(times)}
         v = {name: np.asarray(self._dataset[name].values) for name in self._dataset.data_vars}
+        # searched in the sorted axis: NumPy 2.2.0 to 2.3.0 leak memory for every hashed date
+        at = {name: np.minimum(np.searchsorted(times, v[name]), times.size - 1)
+              for name in ("start", "end")}
+        known = (times[at["start"]] == v["start"]) & (times[at["end"]] == v["end"])
         actual: dict[tuple, tuple] = {}
         for i in range(v["start"].size):
             loc = tuple(int(v[index_var(d)][i]) for d in self.location_dims)
-            s, e = position.get(v["start"][i]), position.get(v["end"][i])
-            require(s is not None and e is not None, f"event {v['event_id'][i]} dates not in mask")
+            require(known[i], f"event {v['event_id'][i]} dates not in mask")
+            s, e = int(at["start"][i]), int(at["end"][i])
             actual[(loc, s, e)] = (bool(v["qualified"][i]), int(v["n_exceedance_days"][i]),
                                    int(v["n_joined_gap_days"][i]), bool(v["left_censored"][i]),
                                    bool(v["right_censored"][i]), int(v["censor_reason"][i]),

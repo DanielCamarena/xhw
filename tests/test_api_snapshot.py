@@ -297,7 +297,7 @@ EXPECTED_SIGNATURES = {
                             "tolerance: 'float | None' = None, phases: 'CompoundPhase | None' = "
                             "None, provenance: 'Provenance | None' = None, time_matching: 'str | "
                             "None' = None, on_day_definition_mismatch: 'str' = 'warn', "
-                            "max_working_bytes: 'int' = 536870912, tile_cells: 'int | None' = "
+                            "max_working_bytes: 'int' = 4294967296, tile_cells: 'int | None' = "
                             "None) -> 'CouplingGraph'",
     "build_nearest_sea_pairs": "(ahw: 'XMask', mhw: 'XMask', *, max_distance_km: 'float', "
                                "tie_tolerance_km: 'float' = 1e-09, ties: 'str' = 'first', band_km: "
@@ -559,7 +559,7 @@ EXPECTED_METHOD_SIGNATURES = {
     'CompoundPhase.to_dataset': ('method', "(self) -> 'xr.Dataset'"),
     'CouplingGraph.check_against': ('method',
         "(self, ahw, mhw, *, pairs: 'PairsTable | None' = None, overlap: 'OverlapTable | None' "
-        "= None, phases: 'CompoundPhase | None' = None, max_working_bytes: 'int' = 536870912, "
+        "= None, phases: 'CompoundPhase | None' = None, max_working_bytes: 'int' = 4294967296, "
         "tile_cells: 'int | None' = None) -> 'None'"),
     'CouplingGraph.check_invariants': ('method', "(self) -> 'None'"),
     'CouplingGraph.dataset': ('property', ''),

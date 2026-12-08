@@ -308,13 +308,16 @@ with a `TrackedSide`, the remapped states of every band are gathered for the who
 before the graph is built. The column has no bands.
 
 `build_coupling_graph` estimates its working memory in stages, before allocating, and stops
-with `MemoryError` when an estimate exceeds `max_working_bytes` (default 512 MiB); the message
+with `MemoryError` when an estimate exceeds `max_working_bytes` (default 4 GiB); the message
 says how many bytes are needed. It is a threshold on an estimate, not a cap on resident
-memory. The estimates and the counts are recorded in the `execution_summary` attribute. As a
-reference, one year of a North Pacific grid with `coupling_grid` (12.1 million target
-cell-days, 3.6 million witnesses, a shifted copy of a marine field standing in for the
-atmospheric side) reached a resident peak of 3.7 GiB with both masks; build times between
-85 s and 270 s were measured, depending on machine load.
+memory: it leaves out the masks themselves and what Dask allocates to compute them. With cell
+events on both sides the estimate was 1.4 to 4.4 times the measured allocation; with a
+`TrackedSide` it can be much larger than the memory used. The estimates and the counts are
+recorded in the `execution_summary` attribute. As a reference, one year of a North Pacific
+grid with `coupling_grid` (12.1 million target cell-days, 3.6 million witnesses, a shifted
+copy of a marine field standing in for the atmospheric side) reached a resident peak of 1.7
+GiB with both masks, for an estimate of 2.4 GB; build times between 80 s and 270 s were
+measured, depending on machine load.
 
 ## Save, read and check
 

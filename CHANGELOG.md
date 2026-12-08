@@ -50,6 +50,9 @@ The results are descriptive: they test no significance and imply no causation.
   2026, merging coordinates could rewrite the attributes of a coordinate the result shared
   with the input, so `detect` cleared, for example, the CF `bounds` of the input's depth and
   the mask lost the layer edges. `detect` now works on a shallow copy and keeps the bounds.
+- **`EventCatalog.check_against` no longer leaks memory with NumPy 2.2.0 to 2.3.0.** Those
+  versions do not free 160 bytes for every date used as a dictionary key. The check now
+  searches the dates in the time axis, and it uses less memory with every NumPy version.
 - **Saving products: write NetCDF-4.** The [API reference](docs/API.md) now says to pass
   `engine="h5netcdf"` (or `"netcdf4"`). Without an engine, xarray may write NETCDF3 through
   SciPy, which has no `uint8` or `int64`, and `from_dataset` then rejects the file. This

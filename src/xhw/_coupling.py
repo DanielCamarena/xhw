@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, replace
+from itertools import chain
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -103,6 +104,7 @@ EDGE_STATUS_MEANINGS = "accepted pending"
 PENDING_MEANINGS = "first_end_censored second_start_censored"
 P_FIRST_END, P_SECOND_START = 1, 2
 WINDOW_END_BIT = 2                  # censor_reason bit of the catalog (window_end)
+_CHECK_BLOCK = 1 << 16               # rows of a block of check_invariants
 _UNBOUNDED = 1 << 40                # slack of a censored end at the edge of the source
 
 
@@ -434,10 +436,10 @@ def _evaluate(ctx, ia: int, im: int, unit: int, ca: int, cm: int, count_only: bo
               outcomes: dict | None = None):
     """The edge of one pair of events in one unit, or None.
 
-    With `count_only` it returns ``(1, witness rows, phase links)`` without building witnesses
-    or measures during the initial memory estimate and tallies the outcome of the pair in
-    `outcomes`. Every array is taken on the span of the two events clipped to W, never on the
-    whole time axis."""
+    With `count_only` it returns ``(witness rows, phase links, days of the marine event in W)``
+    without building witnesses or measures (first pass of the memory estimate) and tallies the
+    outcome of the pair in `outcomes`. Every array is taken on the span of the two events clipped
+    to W, never on the whole time axis."""
     A, M, w0, w1, S = ctx.A, ctx.M, ctx.w0, ctx.w1, ctx.S
     a, m = A.ev, M.ev
 
@@ -488,7 +490,7 @@ def _evaluate(ctx, ia: int, im: int, unit: int, ca: int, cm: int, count_only: bo
             links = int(np.unique(ph[ph > 0]).size)
         outcome("concurrent" if n_contact else
                 "precedence_pending" if pending else "precedence_accepted")
-        return 1, n_contact or 1, links
+        return n_contact or 1, links, min(em, w1) - max(sm, w0) + 1
     if not n_contact:
         contact = []
         wit = [(ea, sm)] if kind == A_PRECEDES_M else [(sa, em)]
@@ -522,12 +524,12 @@ def _evaluate(ctx, ia: int, im: int, unit: int, ca: int, cm: int, count_only: bo
         "counts": [int(np.count_nonzero(x)) for x in (
             ta, tm, ta & tm, ta | tm, d_mask, ta & jv, tm & jv, ta & tm & jv, (ta | tm) & jv,
             d_mask & jv, ta & lost_a, tm & lost_m, d_mask & (lost_a | lost_m))],
-        "witnesses": _Witnesses([
+        "witnesses": [
             (unit, da, dm, bool(A.valid[da, ca]), bool(M.valid[dm, cm]), bool(A.gap[da, ca]),
              bool(M.gap[dm, cm]), bool(A.filled[da, ca]), bool(M.filled[dm, cm]),
              float(g.fraction[da, unit]) if g is not None else np.nan,
              float(col.fraction[dm, unit]) if col is not None else np.nan)
-            for da, dm in wit])}
+            for da, dm in wit]}
     # the constants of the edge and its measures: N on contact days with joint
     # validity; Q on active days with joint validity; Q native on valid active days
     if g is not None:
@@ -1303,7 +1305,7 @@ def _evaluate_tracked(ctx, ia: int, im: int, outcomes: dict):
         "counts": [int(np.count_nonzero(x)) for x in (
             ta, tm, ta & tm, ta | tm, d_mask, ta_jv, tm_jv, ta_jv & tm_jv, ta_jv | tm_jv,
             d_jv, ta & lost_a, tm & lost_m)],
-        "witnesses": _Witnesses([witness(u, d1, d2) for u, d1, d2 in wit_days]),
+        "witnesses": [witness(u, d1, d2) for u, d1, d2 in wit_days],
         "n_units": len({u for u, _d1, _d2 in wit_days}),
         "constants": (nan, nan, nan, nan, nan), "volumes": [nan, nan, nan]}
     # a contact day is in a joined gap without data only through the pieces of the contact
@@ -1455,22 +1457,16 @@ def _tracked_search(ctx, side: str, k: int, has_accepted: bool, ends: dict, cach
 def _tracked_graph(ctx, sel_a, sel_m, outcomes: dict) -> tuple:
     """Edges and node searches of a graph with a tracked side."""
     pairs = _tracked_pairs(ctx, sel_a, sel_m)
-    edges = [r for r in (_evaluate_tracked(ctx, ia, im, outcomes) for ia, im in pairs)
-             if r is not None]
-    accepted = {(s_, r[s_]) for r in edges if r["status"] == 0 for s_ in ("a", "m")}
-    ends: dict = {"a": {}, "m": {}}
-    for r in edges:
-        if r["status"] == 0:
-            continue
-        for unit, da, dm, *_ in r["witnesses"]:
-            ends["a"].setdefault(r["a"], {}).setdefault(unit, []).append(dm)
-            ends["m"].setdefault(r["m"], {}).setdefault(unit, []).append(da)
+    edges = _EdgeStore(ctx.A.ev.id.size, ctx.M.ev.id.size, tracked=True)
+    edges.extend(r for r in (_evaluate_tracked(ctx, ia, im, outcomes) for ia, im in pairs)
+                 if r is not None)
     cache: dict = {}
-    searched, bits = {}, {}
+    searched, bits = _NodeSearch(ctx.A.ev.id.size, ctx.M.ev.id.size), {}
     for side, sel in (("a", sel_a), ("m", sel_m)):
         for k in sel.tolist():
-            searched[(side, k)], bits[(side, k)] = _tracked_search(
-                ctx, side, k, (side, k) in accepted, ends[side].get(k, {}), cache)
+            found, bits[(side, k)] = _tracked_search(
+                ctx, side, k, bool(edges.accepted[side][k]), edges.ends[side].get(k, {}), cache)
+            searched.put(side, k, found)
     return edges, searched, bits, len(pairs)
 
 
@@ -1500,18 +1496,19 @@ def _unit_presence(ctx, sel: dict) -> None:
             ctx.unit_covered[side] = covered
 
 
-def _phase_links_tracked(index, edges: list, ctx) -> list:
+def _phase_links_tracked(index, edges: _EdgeStore, ctx) -> list:
     """Links of a graph with a tracked side: each concurrence is linked to the phases that
     hold its contact witnesses, crossed by day AND unit, with the number of distinct
     witness days as contribution. Phase relations hold local catalog IDs. The relation columns
     of a link carry the eligibility of the edge itself, based on its lag window."""
     field, status, _relations = index
     out = []
-    for k, row in enumerate(edges):
+    for k, e in enumerate(edges.order.tolist()):
+        row, witnesses = edges.edge(e)
         if row["kind"] != CONCURRENT:
             continue
         days: dict = {}
-        for unit, da, _dm, *_ in row["witnesses"]:
+        for unit, da in zip(witnesses["unit"].tolist(), witnesses["day_a"].tolist()):
             p = int(field[da - ctx.w0, unit])
             if p:
                 days.setdefault(p, set()).add(da)
@@ -1872,7 +1869,7 @@ class CouplingGraph:
     def check_against(self, ahw, mhw, *, pairs: PairsTable | None = None,
                       overlap: OverlapTable | None = None,
                       phases: CompoundPhase | None = None,
-                      max_working_bytes: int = 536870912,
+                      max_working_bytes: int = 4294967296,
                       tile_cells: int | None = None) -> None:
         """Rebuild the graph from its sources and compare every table and the scientific
         metadata. This check verifies whether a day
@@ -2061,6 +2058,68 @@ def _days(stamps: np.ndarray) -> np.ndarray:
     return stamps.astype("datetime64[D]").astype(np.int64)
 
 
+def _row_blocks(n: int):
+    """Slices of `_CHECK_BLOCK` rows: the checks of the large tables never hold more at once."""
+    return (slice(i, min(i + _CHECK_BLOCK, n)) for i in range(0, n, _CHECK_BLOCK))
+
+
+def _refer_to_edges(edge: np.ndarray, n_edges: int) -> bool:
+    return edge.size == 0 or bool(edge.min() >= 1 and edge.max() <= n_edges)
+
+
+def _edge_blocks(edge: np.ndarray, n_edges: int):
+    """(rows, first edge, stop edge), zero-based, with every row of each edge in one block and in
+    table order, also if the table is not sorted: what is counted or summed per edge does not
+    depend on the block. An edge longer than `_CHECK_BLOCK` is a block of its own. Only a table
+    out of order, which is already an error, needs an index of all its rows."""
+    in_order = all(np.all(edge[b.start + 1:b.stop + 1] >= edge[b.start:b.stop])
+                   for b in _row_blocks(edge.size - 1))
+    order = None if in_order else np.argsort(edge, kind="stable")
+    ends = np.cumsum(np.bincount(edge, minlength=n_edges + 1)[1:])
+    row = first = 0
+    while row < edge.size:
+        stop = max(int(np.searchsorted(ends, row + _CHECK_BLOCK, side="right")), first + 1)
+        end = int(ends[stop - 1])
+        if end > row:
+            yield slice(row, end) if order is None else order[row:end], first, stop
+        row, first = end, stop
+
+
+def _distinct(edge: np.ndarray, value: np.ndarray) -> tuple:
+    """Distinct (edge, value) of a block that is not empty: the order that groups the rows, the
+    first row of each group in that order, and the edge of each group."""
+    order = np.lexsort((value, edge))
+    e, x = edge[order], value[order]
+    first = np.flatnonzero(np.concatenate(([True], (e[1:] != e[:-1]) | (x[1:] != x[:-1]))))
+    return order, first, e[first]
+
+
+def _strictly_increasing(*columns) -> bool:
+    """Rows unique and sorted by the columns, in that order (stamps compared by day)."""
+    n = columns[0].size
+    for i in range(0, n - 1, _CHECK_BLOCK):
+        stop = min(i + _CHECK_BLOCK, n - 1)
+        greater, equal = np.zeros(stop - i, bool), np.ones(stop - i, bool)
+        for column in columns:
+            x = column[i:stop + 1]                  # one row shared with the next block
+            x = _days(x) if x.dtype.kind == "M" else x
+            greater |= equal & (x[1:] > x[:-1])
+            equal &= x[1:] == x[:-1]
+        if not greater.all():
+            return False
+    return True
+
+
+def _node_rows(numbers: np.ndarray, wanted: np.ndarray) -> np.ndarray:
+    """Row of each wanted node number, -1 if missing (the last row if a number is repeated)."""
+    if numbers.size == 0:
+        return np.full(wanted.size, -1, np.int64)
+    order = np.argsort(numbers, kind="stable")
+    ranked = numbers[order]
+    at = np.searchsorted(ranked, wanted, side="right") - 1
+    return np.where((at >= 0) & (ranked[at] == wanted), order[at], -1)
+
+
 def _window_days(g: CouplingGraph) -> tuple[int, int]:
     return tuple(int(_days(np.array([_stamp(w)]))[0]) for w in (g.window_start, g.window_end))
 
@@ -2069,9 +2128,10 @@ def _check_nodes(g: CouplingGraph, v: dict, check) -> None:
     attrs = g._dataset.attrs
     n = v["node_number"].size
     check(v["node_number"] == np.arange(1, n + 1), 2, "node numbers are not 1..N")
-    keys = set(zip(v["node_side"].tolist(), v["node_catalog_run_id"].astype(str).tolist(),
-                   v["node_event_id"].tolist()))
-    check(len(keys) == n, 2, "duplicate node keys (side, catalog run, event id)")
+    run = np.unique(v["node_catalog_run_id"].astype(str), return_inverse=True)[1]
+    order = np.lexsort((v["node_event_id"], run, v["node_side"]))
+    check(_strictly_increasing(v["node_side"][order], run[order], v["node_event_id"][order]), 2,
+          "duplicate node keys (side, catalog run, event id)")
     runs_ = np.where(v["node_side"] == 0, g.source_catalog_run_id_a, g.source_catalog_run_id_m)
     check(v["node_catalog_run_id"].astype(str) == runs_, 2,
           "a node catalog run id is not the one of its side")
@@ -2086,7 +2146,7 @@ def _check_nodes(g: CouplingGraph, v: dict, check) -> None:
                 continue
             bad = v["node_number"][own & ((idx < 0) | (idx >= size))]
             check(bad.size == 0, 2, f"node_index_{side}_{d} must be in [0, {size}) on its side "
-                  f"(nodes {bad.tolist()[:5]})")
+                  f"(nodes {bad[:5].tolist()})")
             check(np.all(idx[~own] == -1), 2, f"node_index_{side}_{d} must be -1 on the other side")
     start, end = _days(v["node_start"]), _days(v["node_end"])
     check(start <= end, 3, "node start after node end")
@@ -2120,11 +2180,12 @@ def _check_search(g, v, check, start, end, left, right, reason) -> None:
     status, why = v["node_search_status"], v["node_search_reason"].astype(np.int64)
     n_edges = v["edge_number"].size
     accepted = v["edge_status"] == 0 if n_edges else np.zeros(0, bool)
-    accepted_nodes = set(v["edge_node_a"][accepted].tolist()) | set(
-        v["edge_node_m"][accepted].tolist())
-    pending_nodes = set(v["edge_node_a"][~accepted].tolist()) | set(
-        v["edge_node_m"][~accepted].tolist())
-    has = np.isin(v["node_number"], list(accepted_nodes))
+
+    def ends_of(edges):
+        return (np.isin(v["node_number"], v["edge_node_a"][edges])
+                | np.isin(v["node_number"], v["edge_node_m"][edges]))
+
+    has = ends_of(accepted)
     check((status == S_ACCEPTED) == has, 12, "accepted search status differs from the edges")
     counters = {name: v[f"node_search_{name}_days"] for name in
                 ("evaluable", "unknown", "pending", "uncovered")}
@@ -2133,10 +2194,12 @@ def _check_search(g, v, check, start, end, left, right, reason) -> None:
     units = v["node_n_units"]
     check(units >= 0, 12, "node_n_units is negative")
     S = int(attrs["max_separation_days"])
-    horizon = (end - start).astype(object) + (2 * S + 3)       # Python ints: no overflow
     tracked = np.isin(v["node_side"], [0 if s_ == "a" else 1 for s_ in g._tracked_sides])
-    same = np.asarray(v["node_search_required_days"].astype(object)
-                      == horizon * units.astype(object), bool)
+    same = np.zeros(units.size, bool)
+    for b in _row_blocks(units.size):
+        horizon = (end[b] - start[b]).astype(object) + (2 * S + 3)     # Python ints: no overflow
+        same[b] = (v["node_search_required_days"][b].astype(object)
+                   == horizon * units[b].astype(object))
     check(same | tracked, 12, "node_search_required_days != horizon length x units")
     check(sum(counters.values()) == v["node_search_required_days"], 12,
           "search day counters do not add up")
@@ -2154,7 +2217,7 @@ def _check_search(g, v, check, start, end, left, right, reason) -> None:
     undetermined = (((why & (R_NO_SUPPORT | R_UNKNOWN_DAY | R_WINDOW_LIMIT | R_SOURCE_LIMIT
                              | R_CONTEXT)) != 0) | (counters["unknown"] > 0)
                     | (own_open & ~own_future))
-    pending = (~v["node_qualified"] | np.isin(v["node_number"], list(pending_nodes))
+    pending = (~v["node_qualified"] | ends_of(~accepted)
                | (counters["pending"] > 0) | ((why & (R_CANDIDATE | R_CUTOFF)) != 0)
                | own_future)
     expected = np.where(undetermined, S_UNDETERMINED,
@@ -2184,9 +2247,8 @@ def _check_edges(g: CouplingGraph, v: dict, check) -> bool:
     """Invariants 4-8, 10 and 11; returns False when an edge refers to a missing node."""
     n_edges = v["edge_number"].size
     check(v["edge_number"] == np.arange(1, n_edges + 1), 4, "edge numbers are not 1..E")
-    numbers = {int(k): i for i, k in enumerate(v["node_number"].tolist())}
-    ia = np.array([numbers.get(int(k), -1) for k in v["edge_node_a"]], np.int64)
-    im = np.array([numbers.get(int(k), -1) for k in v["edge_node_m"]], np.int64)
+    ia = _node_rows(v["node_number"], v["edge_node_a"])
+    im = _node_rows(v["node_number"], v["edge_node_m"])
     bad = np.flatnonzero((ia < 0) | (im < 0))
     if bad.size:
         missing = sorted(set(v["edge_node_a"][bad].tolist()) | set(v["edge_node_m"][bad].tolist()))
@@ -2194,8 +2256,7 @@ def _check_edges(g: CouplingGraph, v: dict, check) -> bool:
         return False
     check((v["node_side"][ia] == 0) & (v["node_side"][im] == 1), 4,
           "edge_node_a must be atmospheric and edge_node_m marine")
-    pairs = list(zip(v["edge_node_a"].tolist(), v["edge_node_m"].tolist()))
-    check(len(set(pairs)) == len(pairs) and pairs == sorted(pairs), 4,
+    check(_strictly_increasing(v["edge_node_a"], v["edge_node_m"]), 4,
           "edges are not unique pairs sorted by (node_a, node_m)")
     accepted = v["edge_status"] == 0
     check(v["node_qualified"][ia] & v["node_qualified"][im], 4,
@@ -2384,44 +2445,55 @@ def _check_tracked(g: CouplingGraph, v: dict, check) -> None:
           "evidence reasons on a node of cell events")
     check(((bits & TR_NO_EVIDENCE) == 0) | (v["node_n_units"] == 0), 16,
           "a node without evidence has no unit")
-    n_edges = v["edge_number"].size
-    edge = v["witness_edge"]
-    units: dict = {}
-    for e_, u_ in zip(edge.tolist(), v["witness_unit"].tolist()):
-        units.setdefault(e_, set()).add(u_)
-    n_units = np.array([len(units.get(k + 1, ())) for k in range(n_edges)], np.int64)
-    check(v["edge_n_units"] == n_units, 16, "edge_n_units differs from the witness units")
-    ma, mm, mu = v["witness_measure_a"], v["witness_measure_m"], v["witness_unit_measure"]
-    for name, values in (("measure_a", ma), ("measure_m", mm), ("unit_measure", mu)):
-        check(np.isnan(values) | (values >= 0), 16, f"witness_{name} is negative")
-    conc = v["edge_association_type"][edge - 1] == CONCURRENT
-    rule = g.coupling.spatial_rule
-    if rule == "same_support":
-        # one piece per unit and day: N is the sum of the contact witnesses valid on both sides
-        valid = conc & v["witness_valid_a"] & v["witness_valid_m"]
-        for x, values in (("a", ma), ("m", mm)):
-            got = np.bincount(edge[valid], weights=np.where(np.isnan(values), 0.0,
-                                                            values)[valid],
-                              minlength=n_edges + 1)[1:]
-            num = v[f"edge_area_time_numerator_{x}"]
-            known = ~np.isnan(num)
-            check(~known | np.isclose(num, got, rtol=1e-12, atol=0.0), 16,
-                  f"edge_area_time_numerator_{x} != the measures of its contact witnesses "
-                  "valid on both sides")
-    else:
-        # a land cell of two coastal pairs counts once per day; the remapped validity of a
-        # grid unit may exclude a witness: N is at most the sum of the contact witnesses
-        got = np.bincount(edge[conc], weights=np.where(np.isnan(ma), 0.0, ma)[conc],
-                          minlength=n_edges + 1)[1:]
-        num = v["edge_area_time_numerator_a"]
-        check(np.isnan(num) | (num <= got * (1 + 1e-12) + 1e-9), 16,
-              "edge_area_time_numerator_a exceeds the measures of its contact witnesses")
-        if rule == "coupling_grid":
-            check(np.isclose(v["edge_area_time_numerator_m"], num, rtol=1e-12, atol=0.0)
-                  | np.isnan(num), 16, "in the grid N of the sea is the shared air piece")
+    if _refer_to_edges(v["witness_edge"], v["edge_number"].size):   # else invariant 9 says it
+        _check_tracked_witnesses(g, v, check)
     if _RELATIONS_WITHOUT_NODES in attrs:
         check(int(attrs[_RELATIONS_WITHOUT_NODES]) >= 0, 16,
               f"{_RELATIONS_WITHOUT_NODES} must be >= 0")
+
+
+def _check_tracked_witnesses(g: CouplingGraph, v: dict, check) -> None:
+    """Invariant 16, units and measures of the witnesses of each edge, by blocks of edges."""
+    n_edges = v["edge_number"].size
+    measures = {name: v[f"witness_{name}"] for name in ("measure_a", "measure_m", "unit_measure")}
+    same = g.coupling.spatial_rule == "same_support"
+    n_units = np.zeros(n_edges, np.int64)
+    positive = dict.fromkeys(measures, True)
+    got = {x: np.zeros(n_edges) for x in (("a", "m") if same else ("a",))}
+    for rows, first, stop in _edge_blocks(v["witness_edge"], n_edges):
+        e = v["witness_edge"][rows] - 1 - first
+        n_units[first:stop] = np.bincount(_distinct(e, v["witness_unit"][rows])[2],
+                                          minlength=stop - first)
+        for name, values in measures.items():
+            values = values[rows]
+            positive[name] &= bool(np.all(np.isnan(values) | (values >= 0)))
+        used = v["edge_association_type"][first:stop][e] == CONCURRENT
+        if same:
+            used &= v["witness_valid_a"][rows] & v["witness_valid_m"][rows]
+        for x, total in got.items():
+            values = measures[f"measure_{x}"][rows][used]
+            total[first:stop] = np.bincount(e[used], weights=np.where(
+                np.isnan(values), 0.0, values), minlength=stop - first)
+    check(v["edge_n_units"] == n_units, 16, "edge_n_units differs from the witness units")
+    for name, ok in positive.items():
+        check(ok, 16, f"witness_{name} is negative")
+    if same:
+        # one piece per unit and day: N is the sum of the contact witnesses valid on both sides
+        for x, total in got.items():
+            num = v[f"edge_area_time_numerator_{x}"]
+            known = ~np.isnan(num)
+            check(~known | np.isclose(num, total, rtol=1e-12, atol=0.0), 16,
+                  f"edge_area_time_numerator_{x} != the measures of its contact witnesses "
+                  "valid on both sides")
+        return
+    # a land cell of two coastal pairs counts once per day; the remapped validity of a
+    # grid unit may exclude a witness: N is at most the sum of the contact witnesses
+    num = v["edge_area_time_numerator_a"]
+    check(np.isnan(num) | (num <= got["a"] * (1 + 1e-12) + 1e-9), 16,
+          "edge_area_time_numerator_a exceeds the measures of its contact witnesses")
+    if g.coupling.spatial_rule == "coupling_grid":
+        check(np.isclose(v["edge_area_time_numerator_m"], num, rtol=1e-12, atol=0.0)
+              | np.isnan(num), 16, "in the grid N of the sea is the shared air piece")
 
 
 def _check_counts(g, v, check, ends) -> None:
@@ -2463,83 +2535,106 @@ def _check_counts(g, v, check, ends) -> None:
 
 
 def _check_witnesses(g: CouplingGraph, v: dict, check) -> None:
+    """Invariants 9 and 10 of the witnesses, the largest table: by blocks of rows, and by blocks
+    of edges for the days counted per edge. Each rule is reported once, in a fixed order."""
     n_edges = v["edge_number"].size
     edge = v["witness_edge"]
-    check((edge >= 1) & (edge <= n_edges), 9, "a witness refers to a missing edge")
-    if not np.all((edge >= 1) & (edge <= n_edges)):
+    refer = _refer_to_edges(edge, n_edges)
+    check(refer, 9, "a witness refers to a missing edge")
+    if not refer:
         return
-    da, dm = _days(v["witness_day_a"]), _days(v["witness_day_m"])
-    rows = list(zip(edge.tolist(), v["witness_unit"].tolist(), da.tolist(), dm.tolist()))
-    check(len(set(rows)) == len(rows) and rows == sorted(rows), 9,
-          "witness rows are not unique and sorted by (edge, unit, day A, day M)")
-    counts = np.bincount(edge, minlength=n_edges + 1)[1:]
-    check(counts == v["edge_n_witnesses"], 9, "edge_n_witnesses differs from its rows")
-    k = edge - 1
-    numbers = {int(x): i for i, x in enumerate(v["node_number"].tolist())}
-    ia = np.array([numbers[int(x)] for x in v["edge_node_a"][k]], np.int64)
-    im = np.array([numbers[int(x)] for x in v["edge_node_m"][k]], np.int64)
-    if g.coupling.spatial_rule == "same_support" and not g._tracked_sides:
-        _check_same_units(g, v, check, ia, im)
-    elif g._tracked_sides and g.coupling.spatial_rule == "same_support":
-        cells = int(np.prod(json.loads(g._dataset.attrs["location_shape_a"])))
-        check((v["witness_unit"] >= 0) & (v["witness_unit"] < cells), 9,
-              "a witness unit is outside the cells")
-    sa, ea = _days(v["node_start"][ia]), _days(v["node_end"][ia])
-    sm, em = _days(v["node_start"][im]), _days(v["node_end"][im])
-    kind = v["edge_association_type"][k]
+    check(_strictly_increasing(edge, v["witness_unit"], v["witness_day_a"], v["witness_day_m"]),
+          9, "witness rows are not unique and sorted by (edge, unit, day A, day M)")
+    check(np.bincount(edge, minlength=n_edges + 1)[1:] == v["edge_n_witnesses"], 9,
+          "edge_n_witnesses differs from its rows")
+    attrs = g._dataset.attrs
+    rule = g.coupling.spatial_rule
+    cells = int(np.prod(json.loads(attrs["location_shape_a"]))) if (
+        g._tracked_sides and rule == "same_support") else None
+    column = grid = None                            # (units, lowest fraction of a contact)
+    if "column_n_units" in attrs:
+        column = (int(attrs["column_n_units"]), float(attrs["column_threshold"])
+                  - float(attrs["column_tolerance"]) - F32_TOL)
+    if "grid_n_units" in attrs:
+        grid = (int(attrs["grid_n_units"]), float(attrs["grid_binarization_threshold"])
+                - float(attrs["grid_tolerance"]) - F32_TOL)
+    node_a = _node_rows(v["node_number"], v["edge_node_a"])
+    node_m = _node_rows(v["node_number"], v["edge_node_m"])
     w0, w1 = _window_days(g)
-    conc = kind == CONCURRENT
-    check(~conc | ((da == dm) & (da >= np.maximum(sa, sm)) & (da <= np.minimum(ea, em))
-                   & (da >= w0) & (da <= w1)), 9,
+    failed: set = set()
+    bad_units: list = []                            # the first rows, for the message
+    bad_stamps: list = []
+
+    def rows_ok(name, ok):
+        if not np.all(ok):
+            failed.add(name)
+
+    for b in _row_blocks(edge.size):
+        k = edge[b] - 1
+        ia, im = node_a[k], node_m[k]
+        unit = v["witness_unit"][b]
+        if rule == "same_support" and not g._tracked_sides:
+            wrong = _wrong_units(g, v, unit, ia, im)
+            bad_units += (b.start + wrong[:5 - len(bad_units)]).tolist()
+        elif cells is not None:
+            rows_ok("cells", (unit >= 0) & (unit < cells))
+        stamp_a, stamp_m = v["witness_day_a"][b], v["witness_day_m"][b]
+        da, dm = _days(stamp_a), _days(stamp_m)
+        sa, ea = _days(v["node_start"][ia]), _days(v["node_end"][ia])
+        sm, em = _days(v["node_start"][im]), _days(v["node_end"][im])
+        kind = v["edge_association_type"][k]
+        conc, a_first = kind == CONCURRENT, kind == A_PRECEDES_M
+        rows_ok("contact", ~conc | ((da == dm) & (da >= np.maximum(sa, sm))
+                                    & (da <= np.minimum(ea, em)) & (da >= w0) & (da <= w1)))
+        rows_ok("endpoint", conc | np.where(a_first, (da == ea) & (dm == sm),
+                                            (da == sa) & (dm == em)))
+        end_a = np.where(a_first, v["node_end"][ia], v["node_start"][ia])
+        end_m = np.where(a_first, v["node_start"][im], v["node_end"][im])
+        wrong = np.flatnonzero(~conc & ((stamp_a != end_a) | (stamp_m != end_m)))
+        bad_stamps += (b.start + wrong[:5 - len(bad_stamps)]).tolist()
+        for name, limits, fraction in (("column", column, v["witness_fraction_m"][b]),
+                                       ("grid", grid, v["witness_fraction_a"][b])):
+            if limits is None:
+                rows_ok(f"{name} fraction", np.isnan(fraction))
+            else:
+                rows_ok(f"{name} units", (unit >= 0) & (unit < limits[0]))
+                rows_ok(f"{name} fraction", ~conc | (fraction >= limits[1]))
+    gap, contact, contact_jv = (np.zeros(n_edges, np.int64) for _ in range(3))
+    for rows, first, stop in _edge_blocks(edge, n_edges):
+        e = edge[rows] - 1 - first
+        conc = v["edge_association_type"][first:stop][e] == CONCURRENT
+        if not conc.any():
+            continue
+        valid_a, valid_m = v["witness_valid_a"][rows], v["witness_valid_m"][rows]
+        lost = ((v["witness_joined_gap_a"][rows] & ~valid_a)
+                | (v["witness_joined_gap_m"][rows] & ~valid_m))
+        order, start, of = _distinct(e[conc], _days(v["witness_day_a"][rows])[conc])
+        contact[first:stop] = np.bincount(of, minlength=stop - first)
+        for days, flag in ((gap, lost), (contact_jv, valid_a & valid_m)):
+            some = np.logical_or.reduceat(flag[conc][order], start)    # any witness of the day
+            days[first:stop] = np.bincount(of[some], minlength=stop - first)
+
+    check(not bad_units, 9, f"witness rows {bad_units} lie in a unit that is not the cell "
+          "of their parents" if g.grid_a.spatial_dims else "the unit of a point support is 0")
+    check("cells" not in failed, 9, "a witness unit is outside the cells")
+    check("contact" not in failed, 9,
           "a contact witness is not a common day of both intervals inside W")
-    check(conc | np.where(kind == A_PRECEDES_M, (da == ea) & (dm == sm), (da == sa) & (dm == em)),
-          9, "an endpoint witness is not on the end of the first and the start of the second")
-    stamp_a = np.where(kind == A_PRECEDES_M, v["node_end"][ia], v["node_start"][ia])
-    stamp_m = np.where(kind == A_PRECEDES_M, v["node_start"][im], v["node_end"][im])
-    bad = np.flatnonzero(~conc & ((v["witness_day_a"] != stamp_a)
-                                  | (v["witness_day_m"] != stamp_m)))
-    check(bad.size == 0, 9, f"endpoint witness rows {bad.tolist()[:5]} are not the exact stamps "
+    check("endpoint" not in failed, 9,
+          "an endpoint witness is not on the end of the first and the start of the second")
+    check(not bad_stamps, 9, f"endpoint witness rows {bad_stamps} are not the exact stamps "
           "of the ends of their parents")
-    lost = ((v["witness_joined_gap_a"] & ~v["witness_valid_a"])
-            | (v["witness_joined_gap_m"] & ~v["witness_valid_m"]))
-    gap_days: dict = {}
-    for e_, d_, c_, l_ in zip(edge.tolist(), da.tolist(), conc.tolist(), lost.tolist()):
-        if c_ and l_:
-            gap_days.setdefault(e_, set()).add(d_)
-    gap = np.array([len(gap_days.get(e_ + 1, ())) for e_ in range(n_edges)], np.int64)
     check(gap == v["edge_contact_gap_missing_days"], 10,
           "edge_contact_gap_missing_days differs from the witnesses in a joined gap without data")
-    fa, fm = v["witness_fraction_a"], v["witness_fraction_m"]
-    attrs = g._dataset.attrs
-    if "column_n_units" in attrs:
-        units = int(attrs["column_n_units"])
-        check((v["witness_unit"] >= 0) & (v["witness_unit"] < units), 9,
-              "a witness unit is outside the columns")
-        limit = (float(attrs["column_threshold"]) - float(attrs["column_tolerance"]) - F32_TOL)
-        check(~conc | (fm >= limit), 9, "a contact witness has a column fraction below phi - "
-              "epsilon (float32 tolerance)")
-    else:
-        check(np.isnan(fm), 9, "witness_fraction_m is NaN while the sea is native")
-    if "grid_n_units" in attrs:
-        units = int(attrs["grid_n_units"])
-        check((v["witness_unit"] >= 0) & (v["witness_unit"] < units), 9,
-              "a witness unit is outside the units of the overlap table")
-        limit = (float(attrs["grid_binarization_threshold"])
-                 - float(attrs["grid_tolerance"]) - F32_TOL)
-        check(~conc | (fa >= limit), 9,
-              "a contact witness has an air fraction below theta - epsilon (float32 tolerance)")
-    else:
-        check(np.isnan(fa), 9, "witness_fraction_a is NaN while the air is native")
-    distinct, joint = {}, {}
-    both = v["witness_valid_a"] & v["witness_valid_m"]
-    for e_, d_, c_, j_ in zip(edge.tolist(), da.tolist(), conc.tolist(), both.tolist()):
-        if c_:
-            distinct.setdefault(e_, set()).add(d_)
-            if j_:
-                joint.setdefault(e_, set()).add(d_)
-    contact = np.array([len(distinct.get(e_ + 1, ())) for e_ in range(n_edges)], np.int64)
+    check("column units" not in failed, 9, "a witness unit is outside the columns")
+    check("column fraction" not in failed, 9, "witness_fraction_m is NaN while the sea is native"
+          if column is None else "a contact witness has a column fraction below phi - "
+          "epsilon (float32 tolerance)")
+    check("grid units" not in failed, 9,
+          "a witness unit is outside the units of the overlap table")
+    check("grid fraction" not in failed, 9, "witness_fraction_a is NaN while the air is native"
+          if grid is None else "a contact witness has an air fraction below theta - epsilon "
+          "(float32 tolerance)")
     check(contact == v["edge_contact_days"], 9, "contact days differ from the witness days")
-    contact_jv = np.array([len(joint.get(e_ + 1, ())) for e_ in range(n_edges)], np.int64)
     if g._tracked_sides:
         # a day of a tracked pair is jointly valid only if every unit of the pair has data
         check(contact_jv >= v["edge_contact_days_joint_valid"], 10, "contact days with joint "
@@ -2549,14 +2644,13 @@ def _check_witnesses(g: CouplingGraph, v: dict, check) -> None:
               "contact days with joint valid data differ from the witnesses valid on both sides")
 
 
-def _check_same_units(g, v, check, ia, im) -> None:
-    """In same_support the unit is the flat position of the cell in the atmospheric dims, and
-    the two parents of a witness sit in that same cell."""
+def _wrong_units(g, v, unit, ia, im) -> np.ndarray:
+    """Rows whose unit is not the cell of both parents: in same_support the unit is the flat
+    position of the cell in the atmospheric dims (0 in a point support)."""
     dims = g.grid_a.spatial_dims
     shape = tuple(json.loads(g._dataset.attrs["location_shape_a"]))
     if not dims:
-        check(v["witness_unit"] == 0, 9, "the unit of a point support is 0")
-        return
+        return np.flatnonzero(unit != 0)
     index_a = np.stack([v[f"node_index_a_{d}"][ia] for d in dims])
     index_m = np.stack([v[f"node_index_m_{d}"][im] for d in dims])
     size = np.asarray(shape)[:, None]
@@ -2565,10 +2659,7 @@ def _check_same_units(g, v, check, ia, im) -> None:
     rows = np.flatnonzero(inside)                 # rows out of range are invariant 2 already
     cell_a = np.ravel_multi_index(tuple(index_a[:, rows]), shape)
     cell_m = np.ravel_multi_index(tuple(index_m[:, rows]), shape)
-    unit = v["witness_unit"][rows]
-    bad = rows[(unit != cell_a) | (unit != cell_m)]
-    check(bad.size == 0, 9, f"witness rows {bad.tolist()[:5]} lie in a unit that is not the cell "
-          "of their parents")
+    return rows[(unit[rows] != cell_a) | (unit[rows] != cell_m)]
 
 
 def _check_links(g: CouplingGraph, v: dict, check) -> None:
@@ -2587,8 +2678,7 @@ def _check_links(g: CouplingGraph, v: dict, check) -> None:
     check(v["edge_phase_number"] >= 1, 13, "CompoundPhase numbers its phases from 1")
     if not np.all((edge >= 1) & (edge <= n_edges)):
         return
-    keys = list(zip(edge.tolist(), v["edge_phase_number"].tolist()))
-    check(len(set(keys)) == len(keys) and keys == sorted(keys), 13,
+    check(_strictly_increasing(edge, v["edge_phase_number"]), 13,
           "phase links are not unique and sorted by (edge, phase number)")
     check((v["edge_association_type"][edge - 1] == CONCURRENT)
           & (v["edge_status"][edge - 1] == 0), 13, "a phase link needs an accepted concurrence")
@@ -2718,17 +2808,18 @@ def _phase_index(phases: CompoundPhase, ctx) -> tuple:
     return field, status, relations
 
 
-def _phase_links(index, edges: list, ctx) -> list:
+def _phase_links(index, edges: _EdgeStore, ctx) -> list:
     """Rows (edge index, phase number, contribution, phase status, relation status, lag in
     window, lag uncertain): the contact witnesses of each concurrence crossed with the phase
     field by day AND unit; a witness inside a phase needs the relation of its parents."""
     field, status, relations = index
     used, out = set(), []
-    for k, row in enumerate(edges):
+    for k, e in enumerate(edges.order.tolist()):
+        row, witnesses = edges.edge(e)
         if row["kind"] != CONCURRENT:
             continue
         days: dict = {}
-        for unit, da, _dm, *_ in row["witnesses"]:
+        for unit, da in zip(witnesses["unit"].tolist(), witnesses["day_a"].tolist()):
             p = int(field[da - ctx.w0, unit])
             if p:
                 days.setdefault(p, set()).add(da)
@@ -2747,17 +2838,31 @@ def _phase_links(index, edges: list, ctx) -> list:
 
 # --- the build ---------------------------------------------------------------------------------
 
-#: per-row byte estimates of the budget: Python objects held while the tables are built,
-#: generous and not measured; strings add 4 bytes per character of their NumPy width
-#: The estimates cover dictionaries, lists and final columns held while building the tables,
-#: the unit index, table rows checked or located, and temporary arrays for compound phases.
-_NODE_ROW_BYTES, _EDGE_ROW_BYTES, _WITNESS_ROW_BYTES, _LINK_ROW_BYTES = 2048, 2048, 640, 160
+#: conservative estimates of the budget, in bytes per element and above what was measured
+#: with tracemalloc; strings add 4 bytes per character of their NumPy width.
+#: Nodes: 500-1080 B (the index of their cell and the columns).
+#: Edges: 790 B of records, union entries and columns, up to 1 kB more for the ends of a pending
+#: one and, only in the open block of _EdgeStore, a row of Python objects. Witnesses: 38 B stored
+#: and 54 B of the table; in the edge being evaluated, tuples of some 300 B. Union days: 30 B for
+#: each day of the marine parent of an edge (the contact days are among them). Links: 325 B
+_NODE_ROW_BYTES, _EDGE_ROW_BYTES, _WITNESS_ROW_BYTES, _LINK_ROW_BYTES = 1280, 896, 96, 384
+_PENDING_EDGE_BYTES, _OPEN_EDGE_BYTES, _OPEN_WITNESS_BYTES, _UNION_DAY_BYTES = 1024, 4096, 400, 40
+#: with a tracked side an edge may gather most witnesses and is evaluated with Python objects per
+#: cell-day: larger estimates, not measured
+_TRACKED_NODE_BYTES, _TRACKED_EDGE_BYTES, _TRACKED_WITNESS_BYTES = 2048, 2048, 640
+#: unit index (lists of tuples and adjacency dicts, ~405 B measured per unit) and table
+#: rows checked or located
 _UNIT_BYTES, _GEOMETRY_BYTES, _RELATION_BYTES, _TABLE_ROW_BYTES = 1024, 64, 240, 512
-#: _side keeps int8 state, two bools and an int32 row per source cell-day and its peak
-#: reading adds the temperature and the reference (float64); remap_states keeps 14 B per unit-
-#: day and blocks of about 4e6 (day, piece) values of float64 temporaries; the check of a
-#: CompoundPhase walks several (day, unit) arrays at once.
-_SIDE_CELL_DAY_BYTES, _REMAP_UNIT_DAY_BYTES, _REMAP_BLOCK_BYTES = 32, 32, 64
+#: an (unit, air cell, voxel) tuple of a column with a table (83 B measured), and a day of the
+#: axis: copies of the time coordinate and daily columns (44-50 B measured with one cell)
+_TRIPLE_BYTES, _DAY_BYTES = 128, 64
+#: _side keeps int8 state, two bools and an int32 row per source cell-day (8 B) and its peak
+#: reading adds the temperature and the reference (float64; 27 B measured); remap_states gives
+#: 14 B per unit-day while 6 B of the previous band are alive, with blocks of about 4e6 (day,
+#: piece) values of temporaries (44 B each with one piece per unit, less with more); the check of
+#: a CompoundPhase walks several (day, unit) arrays at once
+_SIDE_CELL_DAY_BYTES, _SIDE_KEPT_BYTES, _REMAP_UNIT_DAY_BYTES = 32, 8, 24
+_REMAP_BLOCK_BYTES, _COLUMN_BLOCK_BYTES, _BLOCK_VALUES = 48, 64, 4_000_000
 #: per column-day: project keeps an int8 state, a bool, a float64 volume and a float32 fraction
 #: over every horizontal cell, besides the voxel states of _side (_SIDE_CELL_DAY_BYTES per
 #: voxel-day) and its blocks of (day, layer piece) temporaries; no bands in the column
@@ -2793,7 +2898,7 @@ def build_coupling_graph(ahw, mhw, coupling: CouplingSpec, *, window=None,
                          tolerance: float | None = None, phases: CompoundPhase | None = None,
                          provenance: Provenance | None = None, time_matching: str | None = None,
                          on_day_definition_mismatch: str = "warn",
-                         max_working_bytes: int = 536870912,
+                         max_working_bytes: int = 4294967296,
                          tile_cells: int | None = None) -> CouplingGraph:
     """Event-first association graph of an atmospheric and a marine side.
 
@@ -2842,26 +2947,28 @@ def build_coupling_graph(ahw, mhw, coupling: CouplingSpec, *, window=None,
     Without it the links are ``not_evaluated``.
 
     Cost: on a coastal Peru box (1991-2025, 67 coastal pairs) a graph took about 3 s with both
-    sides by cells, about 4 min with the sea tracked and the air by cells (some 80 times more),
-    and about 15 s with both sides tracked. With cells on both sides the cost follows the
-    number of witnesses (about 20 us and 0.8 KB each): one year of the North Pacific on
-    ``coupling_grid`` (12.1 million target cell-days, 3.6 million witnesses; a shifted copy of a
-    marine field stood in for the air) reached a resident peak of 3.7 GiB with both masks; build
-    times between 85 s and 270 s were measured, depending on the load of the machine.
+    sides by cells, about 4 min with the sea tracked and the air by cells (some 80 times more), and
+    about 15 s with both sides tracked. With cells on both sides the time follows the number of
+    witnesses (about 20 us each): one year of the North Pacific on ``coupling_grid`` (12.1 million
+    target cell-days, 3.6 million witnesses; a shifted copy of a marine field stood in for the air)
+    reached a resident peak of 1.7 GiB with both masks, 0.8 GiB of them allocated by the build;
+    build times between 80 s and 270 s were measured, depending on the load of the machine.
 
     Memory: the data of both masks are loaded into boolean (time, cell) arrays for the eager
     result. Dask-backed inputs give the same graph. `max_working_bytes` bounds a conservative
     estimate, not a measured peak (``execution_summary``): the input arrays, the catalog checks,
-    the geometry, the unit index, remapped grid states and the check of a phase product,
-    from metadata sizes, before any content is validated or loaded; then, after a first pass
-    that only counts nodes, edges, witnesses and links, the search context, the rows and the
-    tables. The build stops with ``MemoryError`` before the allocation that would exceed it,
-    saying how many bytes it needs: raise `max_working_bytes` (default 512 MiB) if the machine
-    has them. On the Peru box, with the air tracked and the sea by cells, the estimate was
-    1.65e9 bytes. With a `TrackedSide`, the lineage and tracked catalog are checked against each
-    other (reading their values) before the first estimate, and the estimate then reserves the
-    pieces of the tracked sides, the presence of each side per unit-day and an upper bound of
-    the edges and witnesses instead of a counting pass.
+    the geometry, the unit index, remapped grid states and the check of a phase product, from
+    metadata sizes, before any content is validated or loaded; then, after a first pass that only
+    counts nodes, edges, witnesses, links and the days of the marine parent of each edge, the
+    search context, the rows and the tables. With cells on both sides it was 1.4 to 4.4 times the
+    measured allocation, masks aside. It leaves out the masks themselves and what Dask allocates to
+    compute them, which depends on their chunks and tasks. The build stops with ``MemoryError``
+    before the allocation that would exceed it, saying how many bytes it needs: raise
+    `max_working_bytes` (default 4 GiB) if the machine has them. On the Peru box, with the air
+    tracked and the sea by cells, the estimate was 1.65e9 bytes. With a `TrackedSide`, its lineage
+    and tracked catalog are checked against each other (reading their values) before the first
+    estimate, and the estimate then reserves the pieces of the tracked sides, the presence of each
+    side per unit-day and an upper bound of the edges and witnesses instead of a counting pass.
 
     `tile_cells` (``coupling_grid`` only): the units are processed in bands of at most
     that many consecutive target cells; the remapped air states of a band are released before
@@ -2911,28 +3018,38 @@ def build_coupling_graph(ahw, mhw, coupling: CouplingSpec, *, window=None,
     cells_m = int(np.prod([mask_m.dataset.sizes[d] for d in mask_m.grid.spatial_dims]))
     n_pieces = int(overlap.dataset.sizes.get("piece", 0)) if gridded else 0
     n_units_max = (int(pairs.dataset.sizes.get("pair", 0)) if coastal
-                   else n_pieces if gridded else cells_a)
+                   else cells_a)
+    if gridded:       # a unit is a target cell with at least one piece
+        n_units_max = min(n_pieces, int(np.prod([mask_m.dataset.sizes[d] for d in (
+            mask_m.grid.spatial_dims[1:] if columned else mask_m.grid.spatial_dims)])))
     n_max = int(cat_a.dataset.sizes["event"] + cat_m.dataset.sizes["event"])
     run_width = max(len(sources[2]), len(sources[3]))
-    parts = {"inputs": 6 * T * (cells_a + cells_m),
-             "catalog_check": 4 * T * max(cells_a, cells_m),
+    node_bytes = _TRACKED_NODE_BYTES if tracked else _NODE_ROW_BYTES
+    parts = {"axis": _DAY_BYTES * T,
+             "inputs": 6 * T * (cells_a + cells_m),
+             "catalog_check": 6 * T * max(cells_a, cells_m),
              "geometry": _GEOMETRY_BYTES * (cells_a + cells_m)
              + _TABLE_ROW_BYTES * (n_units_max if coastal else n_pieces),
              "units": _UNIT_BYTES * (n_units_max + n_pieces),
-             "nodes": (_NODE_ROW_BYTES + 4 * run_width) * n_max}
+             "nodes": (node_bytes + 4 * run_width) * n_max}
     if tracked:       # labels, added and covered layers and the evidence of a tracked side
         parts["tracked"] = _TRACKED_CELL_DAY_BYTES * T * (
             (cells_a if trk_a is not None else 0) + (cells_m if trk_m is not None else 0))
     if gridded:       # air states (_side, its peak temporaries) and remap_states
         band_units = n_units_max if tile_cells is None else min(int(tile_cells), n_units_max)
-        parts["grid_states"] = (_SIDE_CELL_DAY_BYTES * T * cells_a + _REMAP_UNIT_DAY_BYTES * T
-                                * band_units + _REMAP_BLOCK_BYTES * min(T * n_pieces, 4_000_000))
+        # one after the other: the temporaries of _side are gone when the bands are remapped
+        parts["grid_states"] = max(
+            _SIDE_CELL_DAY_BYTES * T * cells_a,
+            _SIDE_KEPT_BYTES * T * cells_a + _REMAP_UNIT_DAY_BYTES * T * band_units
+            + _REMAP_BLOCK_BYTES * min(T * n_pieces, max(_BLOCK_VALUES, n_pieces)))
     if columned:      # voxel states (_side) and projected states for every column
         columns = int(np.prod([mask_m.dataset.sizes[d] for d in mask_m.grid.spatial_dims[1:]]))
         parts["column_states"] = (_SIDE_CELL_DAY_BYTES * T * cells_m
                                   + _COLUMN_DAY_BYTES * T * columns
-                                  + _REMAP_BLOCK_BYTES * min(T * cells_m, 4_000_000)
-                                  + _UNIT_BYTES * cells_m)
+                                  + _COLUMN_BLOCK_BYTES * min(T * cells_m,
+                                                              max(_BLOCK_VALUES, cells_m))
+                                  + _UNIT_BYTES * cells_m
+                                  + _TRIPLE_BYTES * n_pieces * (cells_m // max(columns, 1)))
     if phases is not None:
         pds = phases.dataset
         tdim = phases.grid_a.time_dim
@@ -3131,57 +3248,63 @@ def build_coupling_graph(ahw, mhw, coupling: CouplingSpec, *, window=None,
                     if row is not None:
                         yield row
 
-    n_edges = n_wit = n_links = 0
+    n_edges = n_wit = n_links = n_days = longest = 0
     tracked_bits = None
     if tracked:
         # an upper bound of the pairs, witnesses and index before they are built
         _unit_presence(ctx, {"a": sel_a, "m": sel_m})
         e_bound, w_bound, n_index = _tracked_bounds(ctx, sel_a, sel_m)
         bound = {**parts, "tracked_index": 160 * n_index,
-                 "edges_bound": _EDGE_ROW_BYTES * e_bound,
-                 "witnesses_bound": _WITNESS_ROW_BYTES * w_bound}
+                 "edges_bound": _TRACKED_EDGE_BYTES * e_bound,
+                 "witnesses_bound": _TRACKED_WITNESS_BYTES * w_bound}
         _budget(sum(bound.values()), "the pair index and an upper bound of the edges",
                 max_working_bytes, {**counts, "E_bound": e_bound, "K_bound": w_bound})
         edges, searched, tracked_bits, stats["pairs_examined"] = _tracked_graph(
             ctx, sel_a, sel_m, outcomes)
-        n_edges, n_wit = len(edges), sum(len(r["witnesses"]) for r in edges)
+        n_edges, n_wit = edges.n_edges, edges.n_witnesses
     for band in ([] if tracked else bands):  # first pass: counts only, band by band
         enter(band)
-        for _one, rows, links_ in scan(True, band_cells(band)):
+        for rows, links_, days in scan(True, band_cells(band)):
             n_edges, n_wit, n_links = n_edges + 1, n_wit + rows, n_links + links_
+            n_days, longest = n_days + days, max(longest, rows)
     n_nodes = int(sel_a.size + sel_m.size)
     context_cells = (len({cm for _u, _ca, cm in unit_cells})
                      + len({ca for _u, ca, _cm in unit_cells}))
     counts.update(N=n_nodes, E=n_edges, K=n_wit, P=n_links)
-    parts.update({"nodes": (_NODE_ROW_BYTES + 4 * run_width) * n_nodes,
-                  "search_context": 4 * T * context_cells,
-                  "edges": _EDGE_ROW_BYTES * n_edges, "witnesses": _WITNESS_ROW_BYTES * n_wit,
-                  "links": _LINK_ROW_BYTES * n_links})
+    # "nodes" stays at N_max: the rows of both whole catalogs are loaded, whatever W is
+    parts.update(search_context=4 * T * context_cells, links=_LINK_ROW_BYTES * n_links)
+    if tracked:
+        parts.update(edges=_TRACKED_EDGE_BYTES * n_edges, witnesses=_TRACKED_WITNESS_BYTES * n_wit)
+    else:
+        parts.update(
+            edges=_EDGE_ROW_BYTES * n_edges + _OPEN_EDGE_BYTES * min(n_edges, _EDGE_BLOCK)
+            + _PENDING_EDGE_BYTES * outcomes.get("precedence_pending", 0),
+            witnesses=_WITNESS_ROW_BYTES * n_wit + _OPEN_WITNESS_BYTES * longest,
+            union_days=_UNION_DAY_BYTES * n_days)
     need = sum(parts.values())
     _budget(need, "the search context and the four tables", max_working_bytes, counts)
     if tracked:
         pass
     elif banded:
-        edges, searched = [], None
-        searched = {}
-        parts_of: dict = {}
+        edges = _EdgeStore(A.ev.id.size, M.ev.id.size)
+        found = _SearchParts(A.ev.id.size, M.ev.id.size)
         for band in bands:
             enter(band)
-            band_edges = list(scan(False, band_cells(band)))
-            edges += band_edges
-            _search_band(ctx, band, band_edges, rows_a, rows_m, parts_of)
+            edges.extend(scan(False, band_cells(band)))
+            _search_band(ctx, band, edges.ends, rows_a, rows_m, found)
         if grid_ns is not None:
             grid_ns.side = grid_ns.state = grid_ns.valid = grid_ns.fraction = None
-        accepted = {(s_, r[s_]) for r in edges if r["status"] == 0 for s_ in ("a", "m")}
-        pending = {(s_, r[s_]) for r in edges if r["status"] != 0 for s_ in ("a", "m")}
+        searched = _NodeSearch(A.ev.id.size, M.ev.id.size)
         for side, sel in (("a", sel_a), ("m", sel_m)):
             for k in sel.tolist():
-                searched[(side, k)] = _search_finish(
-                    ctx, side, k, (side, k) in accepted, (side, k) in pending,
-                    parts_of.get((side, k), []))
+                searched.put(side, k, _search_finish(
+                    ctx, side, k, bool(edges.accepted[side][k]), k in edges.ends[side],
+                    [found.get(side, k)]))
+        del found
     else:
-        edges, searched = list(scan(False, unit_cells)), None
-    edges.sort(key=lambda r: (int(A.ev.id[r["a"]]), int(M.ev.id[r["m"]])))
+        edges, searched = _EdgeStore(A.ev.id.size, M.ev.id.size), None
+        edges.extend(scan(False, unit_cells))
+    edges.finish(A.ev.id, M.ev.id)
     window_str = tuple(_stamp_text(times[p]) for p in (w0, w1))
     links = (None if index is None else _phase_links_tracked(index, edges, ctx) if tracked
              else _phase_links(index, edges, ctx))
@@ -3395,17 +3518,10 @@ def _grid_states(overlap, mask_a, cat_a, basis, src_flat, dst_flat, theta, epsil
     return ns
 
 
-def _search_band(ctx, band, band_edges, rows_a, rows_m, parts_of) -> None:
-    """The per-unit search parts of every selected node in the units of one band, with the
-    contrary ends of the pending edges of that band (an edge lives in one unit, so in one
-    band)."""
-    ends: dict = {}
-    for row in band_edges:
-        if row["status"] == 0:
-            continue
-        for unit, da, dm, *_ in row["witnesses"]:
-            ends.setdefault(("a", row["a"]), {}).setdefault(unit, []).append(dm)
-            ends.setdefault(("m", row["m"]), {}).setdefault(unit, []).append(da)
+def _search_band(ctx, band, ends: dict, rows_a, rows_m, found: _SearchParts) -> None:
+    """The per-unit search parts of every selected node in the units of one band, added to
+    `found`. `ends` holds the contrary ends of the pending edges up to this band, by unit (an
+    edge lives in one unit, so in one band)."""
     cache: dict = {}
     for side, rows in (("a", rows_a), ("m", rows_m)):
         for cell, units in ctx.units_of[side].items():
@@ -3415,116 +3531,233 @@ def _search_band(ctx, band, band_edges, rows_a, rows_m, parts_of) -> None:
             for k in rows.get(cell, np.zeros(0, np.int64)).tolist():
                 for unit, oc in mine:
                     part = _search_unit(ctx, side, k, unit, oc,
-                                        ends.get((side, k), {}).get(unit, ()), cache)
-                    parts_of.setdefault((side, k), []).append(part)
+                                        ends[side].get(k, {}).get(unit, ()), cache)
+                    found.add(side, k, part)
 
 
-#: the fields of a witness (one structured record per witness, see `_Witnesses`): unit, day of A,
-#: day of M, valid A, valid M, joined gap A, joined gap M, filled A, filled M, fraction A,
-#: fraction M and, with a tracked side, the measure of A, of M and of the unit
+class _SearchParts:
+    """The per-unit search parts of every node, reduced as they come (reasons by union, flags by
+    "or", counters by sum: the reduction of `_search_finish`) instead of a list per node."""
+
+    def __init__(self, n_a: int, n_m: int):
+        self._of = {side: (np.zeros(n, np.int64), np.zeros(n, bool), np.zeros(n, bool),
+                           np.zeros((n, 4), np.int64)) for side, n in (("a", n_a), ("m", n_m))}
+
+    def add(self, side: str, k: int, part: tuple) -> None:
+        reason, und, pen, tally = self._of[side]
+        reason[k] |= part[0]
+        und[k] |= part[1]
+        pen[k] |= part[2]
+        tally[k] += part[3]
+
+    def get(self, side: str, k: int) -> tuple:
+        reason, und, pen, tally = self._of[side]
+        return int(reason[k]), bool(und[k]), bool(pen[k]), tally[k].tolist()
+
+
+class _NodeSearch:
+    """The search result of every node as columns, indexed by the event row of its side."""
+
+    def __init__(self, n_a: int, n_m: int):
+        dtype = np.dtype([("status", np.int8), ("reason", np.uint16), ("n_units", np.int64),
+                          ("required", np.int64), ("tally", np.int64, (4,))])
+        self.of = {"a": np.zeros(n_a, dtype), "m": np.zeros(n_m, dtype)}
+
+    def put(self, side: str, k: int, result: tuple) -> None:
+        self.of[side][k] = result[:4] + (tuple(result[4]),)
+
+
+#: the fields of a witness, in the order of its tuple: unit, day of A, day of M, valid A, valid
+#: M, joined gap A, joined gap M, filled A, filled M, fraction A, fraction M and, with a tracked
+#: side, the measure of A, of M and of the unit
 _WITNESS_FIELDS = (("unit", np.int64), ("day_a", np.int64), ("day_m", np.int64),
                    ("valid_a", np.bool_), ("valid_m", np.bool_), ("gap_a", np.bool_),
                    ("gap_m", np.bool_), ("filled_a", np.bool_), ("filled_m", np.bool_),
-                   ("fraction_a", np.float64), ("fraction_m", np.float64),
+                   ("fraction_a", np.float32), ("fraction_m", np.float32),
                    ("measure_a", np.float64), ("measure_m", np.float64),
                    ("unit_measure", np.float64))
-
-
-class _Witnesses:
-    """The witnesses of one edge in one structured NumPy array (about 46 B each, 70 B with a
-    tracked side) instead of a list of Python tuples (about 275 B each). Iterating it gives the
-    witness tuples consumed by the rest of the graph (Python ints, bools and floats)."""
-
-    __slots__ = ("records",)
-
-    def __init__(self, rows: list):
-        width = len(rows[0]) if rows else 11
-        self.records = np.array(rows, dtype=np.dtype(list(_WITNESS_FIELDS[:width])))
-
-    def __len__(self) -> int:
-        return len(self.records)
-
-    def __iter__(self):
-        return iter(self.records.tolist())
-
-
+#: the scalars of an edge row, by its keys in `_evaluate` and `_evaluate_tracked`
+_EDGE_RECORD = np.dtype([
+    ("a", np.int64), ("m", np.int64), ("kind", np.int8), ("subtype", np.int8),
+    ("lag", np.int64), ("uncertain", np.bool_), ("in_window", np.int8), ("sep", np.int64),
+    ("status", np.int8), ("pending", np.uint8), ("provisional", np.bool_), ("i", np.int64),
+    ("u", np.int64), ("counts", np.int64, (13,)), ("constants", np.float64, (5,)),
+    ("areas", np.float64, (6,)), ("volumes", np.float64, (3,)), ("n_units", np.int64)])
 _UNION_KINDS = ("air", "sea_n", "sea_q", "vol_n", "vol_q")
+#: one entry of the unions: edge, key number, value and its days (a run of the pool of days)
+_UNION_RECORD = np.dtype([("edge", np.int64), ("key", np.int64), ("value", np.float64),
+                          ("start", np.int64), ("n", np.int64)])
+_EDGE_BLOCK = 4096
 
 
-def _union_totals(edges: list) -> dict:
-    """The deduplicated totals of the graph: each (key, day) of a kind counts once, with the
-    value it was given last, summed in the order of its first appearance over the edges. That
-    is the order and the value of the former dict ``found[kind][(key, day)] = value``, so the
-    float sum is bit for bit the same; built with NumPy codes instead of a dict entry per
-    (key, day)."""
-    sizes = dict.fromkeys(_UNION_KINDS, 0)
-    for r in edges:
-        for kind, _key, _value, days_ in r["union"]:
-            sizes[kind] += len(days_)
-    out = {}
-    for kind in _UNION_KINDS:
-        n = sizes[kind]
-        if n == 0:
-            out[kind] = 0.0
-            continue
-        key_id: dict = {}
-        key_of, day_of = np.empty(n, np.int64), np.empty(n, np.int64)
-        value_of = np.empty(n, np.float64)
-        pos = 0
-        for r in edges:
-            for kind_, key, value, days_ in r["union"]:
-                if kind_ != kind or len(days_) == 0:
+class _EdgeStore:
+    """The edges of a graph as columns, filled by blocks of `_EDGE_BLOCK` rows.
+
+    A row of `_evaluate` is a dict of Python objects of up to 3.4 kB; only the rows of the
+    current block are alive. Edges are numbered in the
+    order they arrive; `finish` gives `order`, the arrival number of each edge of the graph, and
+    `rank`, its inverse. `accepted` and `ends` (node -> unit -> contrary end days of its pending
+    edges) are up to date after every `extend`."""
+
+    def __init__(self, n_a: int, n_m: int, tracked: bool = False):
+        self._fields = np.dtype(list(_WITNESS_FIELDS if tracked else _WITNESS_FIELDS[:11]))
+        self.accepted = {"a": np.zeros(n_a, bool), "m": np.zeros(n_m, bool)}
+        self.ends: dict = {"a": {}, "m": {}}
+        self.n_edges = self.n_witnesses = self._n_days = 0
+        self.order = self.rank = None
+        self._rows: list = []
+        self._edges: list = []           # one structured array per block
+        self._witnesses: list = []       # (records sorted by edge and key, offsets) per block
+        self._days: list = []            # the pool of days of the unions, per block
+        self._unions: dict = {kind: [] for kind in _UNION_KINDS}
+        self._keys: dict = {kind: {} for kind in _UNION_KINDS}
+
+    def extend(self, rows) -> None:
+        for row in rows:
+            if row["status"] == 0:
+                self.accepted["a"][row["a"]] = self.accepted["m"][row["m"]] = True
+            else:
+                for unit, da, dm, *_ in row["witnesses"]:
+                    self.ends["a"].setdefault(row["a"], {}).setdefault(unit, []).append(dm)
+                    self.ends["m"].setdefault(row["m"], {}).setdefault(unit, []).append(da)
+            # compact at once: one edge of long events may hold very many witnesses
+            row["witnesses"] = np.array(row["witnesses"], self._fields)
+            self._rows.append(row)
+            self.n_edges += 1            # counted on arrival: the budget reads them before finish
+            self.n_witnesses += len(row["witnesses"])
+            if len(self._rows) == _EDGE_BLOCK:
+                self._store()
+
+    def _store(self) -> None:
+        rows, self._rows = self._rows, []
+        if not rows:
+            return
+        edges = np.empty(len(rows), _EDGE_RECORD)
+        for name in _EDGE_RECORD.names:
+            edges[name] = [r.get(name, 0) for r in rows] if name == "n_units" else [
+                r[name] for r in rows]
+        self._edges.append(edges)
+        n = np.array([len(r["witnesses"]) for r in rows], np.int64)
+        records = np.concatenate([r.pop("witnesses") for r in rows])
+        self._witnesses.append((_sorted_witnesses(records, n), np.append(0, np.cumsum(n))))
+        pool, items = [], {kind: [] for kind in _UNION_KINDS}
+        for e, r in enumerate(rows, self.n_edges - len(rows)):
+            at: dict = {}                # the air and the sea of an edge may share their days
+            for kind, key, value, days in r["union"]:
+                if len(days) == 0:
                     continue
-                k = key_id.setdefault(key, len(key_id))
-                m = len(days_)
-                key_of[pos:pos + m] = k
-                day_of[pos:pos + m] = days_
-                value_of[pos:pos + m] = value
-                pos += m
-        span = int(day_of.max()) - int(day_of.min()) + 1
-        code = key_of * span + (day_of - int(day_of.min()))
-        _u, first = np.unique(code, return_index=True)
-        _u, last_rev = np.unique(code[::-1], return_index=True)
-        last = n - 1 - last_rev
-        ordered = value_of[last][np.argsort(first, kind="stable")]
-        # Python's own sum, as before: it compensates the rounding (Python 3.12+), np.cumsum
-        # does not, and the totals must stay bit for bit the same
-        out[kind] = float(sum(ordered.tolist()))
-    return out
+                if id(days) not in at:
+                    at[id(days)] = self._n_days
+                    self._n_days += len(days)
+                    pool.append(days)
+                keys = self._keys[kind]
+                items[kind].append((e, keys.setdefault(key, len(keys)), value, at[id(days)],
+                                    len(days)))
+        if pool:
+            self._days.append(np.concatenate(pool).astype(np.int32))
+        for kind, found in items.items():
+            if found:
+                self._unions[kind].append(np.array(found, _UNION_RECORD))
+
+    def finish(self, id_a: np.ndarray, id_m: np.ndarray) -> None:
+        """Store the last block and order the edges by the event ids of their two parents."""
+        self._store()
+        self._keys = {}
+        self.order = np.lexsort((id_m[self._arrived("m")], id_a[self._arrived("a")]))
+        self.rank = np.empty(self.n_edges, np.int64)
+        self.rank[self.order] = np.arange(self.n_edges)
+
+    def _arrived(self, name: str, j: int | None = None) -> np.ndarray:
+        if not self._edges:
+            return np.zeros(0, _EDGE_RECORD[name].base)
+        return np.concatenate([b[name] if j is None else b[name][:, j] for b in self._edges])
+
+    def column(self, name: str, j: int | None = None) -> np.ndarray:
+        """One scalar of every edge (the `j`-th of a vector), in the order of the graph."""
+        return self._arrived(name, j)[self.order]
+
+    def edge(self, e: int) -> tuple:
+        """The scalars and the witness records of the edge that arrived in place `e`."""
+        block, i = divmod(e, _EDGE_BLOCK)
+        records, offsets = self._witnesses[block]
+        return self._edges[block][i], records[offsets[i]:offsets[i + 1]]
+
+    def witness_counts(self) -> np.ndarray:
+        if not self._witnesses:
+            return np.zeros(0, np.int64)
+        return np.concatenate([np.diff(offsets) for _r, offsets in self._witnesses])[self.order]
+
+    def take_witnesses(self) -> dict:
+        """The witness table sorted by (edge, unit, day of A, day of M): ``"edge"`` (1-based) and
+        one array per field. Each block is released once written, so this can be called once."""
+        counts = self.witness_counts()
+        first = np.cumsum(counts) - counts               # first row of each edge of the graph
+        names = self._fields.names
+        out = {name: np.empty(self.n_witnesses, self._fields[name]) for name in names}
+        out["edge"] = np.repeat(np.arange(1, self.n_edges + 1, dtype=np.int64), counts)
+        blocks, self._witnesses = self._witnesses[::-1], None
+        e = 0
+        while blocks:
+            records, offsets = blocks.pop()
+            n = np.diff(offsets)
+            to = (np.repeat(first[self.rank[e:e + n.size]] - offsets[:-1], n)
+                  + np.arange(len(records)))
+            for name in names:
+                out[name][to] = records[name]
+            e += n.size
+        return out
+
+    def take_unions(self) -> dict:
+        """The deduplicated totals of the graph: each (key, day) of a kind counts once, with
+        the value it was given last, summed in the order of its first appearance over the edges
+        of the graph. The float sum depends on that order, so it is part of the result. It
+        releases the entries: call it once."""
+        pool = np.concatenate(self._days) if self._days else np.zeros(0, np.int32)
+        self._days = None
+        return {kind: self._union_total(self._unions.pop(kind), pool) for kind in _UNION_KINDS}
+
+    def _union_total(self, blocks: list, pool: np.ndarray) -> float:
+        if not blocks:
+            return 0.0
+        items = np.concatenate(blocks)
+        items = items[np.argsort(self.rank[items["edge"]], kind="stable")]
+        stop = np.cumsum(items["n"])
+        day = pool[np.repeat(items["start"] - (stop - items["n"]), items["n"])
+                   + np.arange(stop[-1])]
+        low = int(day.min())
+        code = np.repeat(items["key"] * (int(day.max()) - low + 1) - low, items["n"])
+        code += day
+        del day
+        by_code = np.argsort(code, kind="stable")        # equal codes stay in their order
+        code = code[by_code]
+        new = np.flatnonzero(code[1:] != code[:-1]) + 1
+        del code
+        first = by_code[np.append(0, new)]
+        last = by_code[np.append(new, by_code.size) - 1]
+        del by_code
+        value = items["value"][np.searchsorted(stop, last, side="right")]
+        value = value[np.argsort(first, kind="stable")]
+        # Python's own sum: it compensates the rounding (Python 3.12+), np.cumsum does not, and
+        # the totals must stay bit for bit the same; by blocks, without a list of every value
+        return float(sum(chain.from_iterable(
+            value[i:i + 65536].tolist() for i in range(0, value.size, 65536))))
 
 
-#: dtypes of the fields of a witness tuple: unit, day of A, day of M, valid A, valid M, joined
-#: gap A, joined gap M, filled A, filled M, fraction A, fraction M and, with a tracked side, the
-#: measure of A, the measure of M and the measure of the unit
-_WITNESS_DTYPES = (np.int64, np.int64, np.int64, bool, bool, bool, bool, bool, bool,
-                   np.float64, np.float64, np.float64, np.float64, np.float64)
-
-
-def _witness_columns(edges: list) -> dict:
-    """The witnesses of every edge as columns sorted by (edge, unit, day of A, day of M), the
-    order of the former ``sorted`` of the whole tuples: ``"edge"`` (1-based) and one array per
-    field of the witness tuple. Read from the structured arrays of the edges, without a tuple
-    or a Python list per witness. The four keys are unique by
-    construction (one witness per unit and contact days of an edge); two witnesses sharing them
-    would make the order depend on the other fields, so that is an internal error, not a
-    fallback."""
-    n = np.fromiter((len(r["witnesses"]) for r in edges), np.int64, count=len(edges))
-    K = int(n.sum())
-    full = [r["witnesses"].records for r in edges if len(r["witnesses"])]
-    width = len(full[0].dtype.names) if full else len(_WITNESS_DTYPES)
-    records = np.concatenate(full) if full else None
-    cols = {j: (records[_WITNESS_FIELDS[j][0]] if records is not None
-                else np.zeros(0, _WITNESS_DTYPES[j])) for j in range(width)}
-    del records
-    edge = np.repeat(np.arange(1, len(edges) + 1, dtype=np.int64), n)
-    order = np.lexsort((cols[2], cols[1], cols[0], edge))
-    keys = [x[order] for x in (edge, cols[0], cols[1], cols[2])]
-    if K > 1 and np.any(np.logical_and.reduce([np.diff(x) == 0 for x in keys])):
+def _sorted_witnesses(records: np.ndarray, n: np.ndarray) -> np.ndarray:
+    """The witnesses of consecutive edges (`n` of each) sorted inside each edge by (unit, day of
+    A, day of M). The keys are unique by construction (one witness per unit and contact days of
+    an edge); two witnesses sharing them would make the order depend on the other fields, so
+    that is an internal error, not a fallback."""
+    edge = np.repeat(np.arange(n.size), n)
+    order = np.lexsort((records["day_m"], records["day_a"], records["unit"], edge))
+    records = records[order]               # `edge` is already sorted: the order keeps it
+    same = edge[1:] == edge[:-1]
+    for name in ("unit", "day_a", "day_m"):
+        same &= records[name][1:] == records[name][:-1]
+    if np.any(same):
         raise InvariantError("two witnesses of one edge share unit and days: their order would "
                              "depend on the other fields")
-    out = {"edge": keys[0]}
-    out.update({j: cols[j][order] for j in range(width)})
-    return out
+    return records
 
 
 def _stamp_text(stamp) -> str:
@@ -3532,83 +3765,75 @@ def _stamp_text(stamp) -> str:
     return str(np.datetime_as_string(np.datetime64(stamp, "ns"), unit="ns"))
 
 
-def _assemble(ctx, sel_a: np.ndarray, sel_m: np.ndarray, edges: list, links,
-              searched: dict | None = None, tracked_bits: dict | None = None) -> xr.Dataset:
+def _assemble(ctx, sel_a: np.ndarray, sel_m: np.ndarray, edges: _EdgeStore, links,
+              searched: _NodeSearch | None = None, tracked_bits: dict | None = None) -> xr.Dataset:
     A, M, w0, w1 = ctx.A, ctx.M, ctx.w0, ctx.w1
     order_a = sel_a[np.argsort(A.ev.id[sel_a], kind="stable")]
     order_m = sel_m[np.argsort(M.ev.id[sel_m], kind="stable")]
-    number_a = {int(k): i + 1 for i, k in enumerate(order_a)}
-    number_m = {int(k): i + 1 + order_a.size for i, k in enumerate(order_m)}
-    accepted = {"a": set(), "m": set()}
-    ends = {"a": {}, "m": {}}             # node -> unit -> contrary end days of pending edges
-    for row in edges:
-        if row["status"] == 0:
-            accepted["a"].add(row["a"])
-            accepted["m"].add(row["m"])
-            continue
-        for unit, da, dm, *_ in row["witnesses"]:
-            ends["a"].setdefault(row["a"], {}).setdefault(unit, []).append(dm)
-            ends["m"].setdefault(row["m"], {}).setdefault(unit, []).append(da)
-    cache: dict = {}
-    nodes = []
-    for side, data, order in (("a", A, order_a), ("m", M, order_m)):
-        ev = data.ev
-        for k in order.tolist():
-            s, e = int(ev.s[k]), int(ev.e[k])
-            status, reason, n_units, required, tally = (
-                searched[(side, k)] if searched is not None else
-                _search(ctx, side, k, k in accepted[side], ends[side].get(k, {}), cache))
-            nodes.append({
-                "side": 0 if side == "a" else 1, "id": int(ev.id[k]), "run": data.run_id,
-                "cell": int(ev.cell[k]), "start": data.times[s], "end": data.times[e],
-                "left": bool(ev.left[k]), "right": bool(ev.right[k]), "qual": bool(ev.qual[k]),
-                "reason_c": int(ev.reason[k]),
-                "before": max(0, min(e, w0 - 1) - s + 1), "after": max(0, e - max(s, w1 + 1) + 1),
-                "status": status, "reason": reason, "n_units": n_units, "required": required,
-                "tally": tally, "k": k, "s": side})
+    sides = (("a", A, order_a), ("m", M, order_m))
+    if searched is None:
+        searched, cache = _NodeSearch(A.ev.id.size, M.ev.id.size), {}
+        for side, _data, order in sides:
+            for k in order.tolist():
+                searched.put(side, k, _search(ctx, side, k, bool(edges.accepted[side][k]),
+                                              edges.ends[side].get(k, {}), cache))
     ds = xr.Dataset()
 
     def put(dim, name, values, dtype, attrs=None):
         ds[name] = (dim, np.asarray(values, dtype=dtype), attrs or {})
 
-    n_nodes = len(nodes)
+    def both(of):
+        """One column of the nodes: `of(side, data, rows)` on A and then on M."""
+        return np.concatenate([np.asarray(of(*x)) for x in sides])
+
+    n_nodes = int(order_a.size + order_m.size)
     put(NODE_DIM, "node_number", np.arange(1, n_nodes + 1), np.int64)
-    put(NODE_DIM, "node_side", [r["side"] for r in nodes], np.int8)
-    put(NODE_DIM, "node_event_id", [r["id"] for r in nodes], np.int64)
-    put(NODE_DIM, "node_catalog_run_id", [r["run"] for r in nodes], str)
+    put(NODE_DIM, "node_side", np.repeat([0, 1], [order_a.size, order_m.size]), np.int8)
+    put(NODE_DIM, "node_event_id", both(lambda _s, d, k: d.ev.id[k]), np.int64)
+    put(NODE_DIM, "node_catalog_run_id",
+        [A.run_id] * order_a.size + [M.run_id] * order_m.size, str)
+    cell = both(lambda _s, d, k: d.ev.cell[k])
     for side, data in (("a", A), ("m", M)):
         code = 0 if side == "a" else 1
         if data.dims:
             # a tracked node has no cell (-1 in every index column)
-            mine = np.array([r["side"] == code and r["cell"] >= 0 for r in nodes], bool)
-            flat = np.array([r["cell"] if m_ else 0 for r, m_ in zip(nodes, mine)], np.int64)
+            mine = (ds["node_side"].values == code) & (cell >= 0)
+            flat = np.where(mine, cell, 0).astype(np.int64)
             idx = np.unravel_index(flat, data.shape) if n_nodes else [np.zeros(0, np.int64)] * len(
                 data.dims)
             for j, d in enumerate(data.dims):
                 put(NODE_DIM, f"node_index_{side}_{d}", np.where(mine, idx[j], -1), np.int64)
-    put(NODE_DIM, "node_start", [r["start"] for r in nodes], "datetime64[ns]")
-    put(NODE_DIM, "node_end", [r["end"] for r in nodes], "datetime64[ns]")
-    put(NODE_DIM, "node_left_censored", [r["left"] for r in nodes], bool)
-    put(NODE_DIM, "node_right_censored", [r["right"] for r in nodes], bool)
-    put(NODE_DIM, "node_qualified", [r["qual"] for r in nodes], bool)
-    put(NODE_DIM, "node_censor_reason", [r["reason_c"] for r in nodes], np.uint8)
-    put(NODE_DIM, "node_clipped_before_days", [r["before"] for r in nodes], np.int64)
-    put(NODE_DIM, "node_clipped_after_days", [r["after"] for r in nodes], np.int64)
-    put(NODE_DIM, "node_search_status", [r["status"] for r in nodes], np.int8)
-    put(NODE_DIM, "node_search_reason", [r["reason"] for r in nodes], np.uint16,
+    start, end = (both(lambda _s, d, k, f=f: getattr(d.ev, f)[k]).astype(np.int64)
+                  for f in ("s", "e"))
+    put(NODE_DIM, "node_start", both(lambda _s, d, k: d.times[d.ev.s[k]]), "datetime64[ns]")
+    put(NODE_DIM, "node_end", both(lambda _s, d, k: d.times[d.ev.e[k]]), "datetime64[ns]")
+    put(NODE_DIM, "node_left_censored", both(lambda _s, d, k: d.ev.left[k]), bool)
+    put(NODE_DIM, "node_right_censored", both(lambda _s, d, k: d.ev.right[k]), bool)
+    put(NODE_DIM, "node_qualified", both(lambda _s, d, k: d.ev.qual[k]), bool)
+    put(NODE_DIM, "node_censor_reason", both(lambda _s, d, k: d.ev.reason[k]), np.uint8)
+    put(NODE_DIM, "node_clipped_before_days",
+        np.maximum(0, np.minimum(end, w0 - 1) - start + 1), np.int64)
+    put(NODE_DIM, "node_clipped_after_days",
+        np.maximum(0, end - np.maximum(start, w1 + 1) + 1), np.int64)
+    found = both(lambda s_, _d, k: searched.of[s_][k])
+    put(NODE_DIM, "node_search_status", found["status"].copy(), np.int8)
+    put(NODE_DIM, "node_search_reason", found["reason"].copy(), np.uint16,
         {"flag_masks": np.array([1 << k for k in range(9)], np.uint16),
          "flag_meanings": REASON_MEANINGS})
-    put(NODE_DIM, "node_n_units", [r["n_units"] for r in nodes], np.int64)
-    put(NODE_DIM, "node_search_required_days", [r["required"] for r in nodes], np.int64)
+    put(NODE_DIM, "node_n_units", found["n_units"].copy(), np.int64)
+    put(NODE_DIM, "node_search_required_days", found["required"].copy(), np.int64)
     for j, name in enumerate(("evaluable", "unknown", "pending", "uncovered")):
-        put(NODE_DIM, f"node_search_{name}_days", [r["tally"][j] for r in nodes], np.int64)
-    n_edges = len(edges)
+        put(NODE_DIM, f"node_search_{name}_days", found["tally"][:, j].copy(), np.int64)
+    del found
+    n_edges = edges.n_edges
     n_phases = {}
     for k, *_ in links or ():
         n_phases[k] = n_phases.get(k, 0) + 1
     put(EDGE_DIM, "edge_number", np.arange(1, n_edges + 1), np.int64)
-    put(EDGE_DIM, "edge_node_a", [number_a[r["a"]] for r in edges], np.int64)
-    put(EDGE_DIM, "edge_node_m", [number_m[r["m"]] for r in edges], np.int64)
+    for side, data, order, before in (("a", A, order_a, 0), ("m", M, order_m, order_a.size)):
+        number = np.zeros(data.ev.id.size, np.int64)
+        number[order] = np.arange(1, order.size + 1) + before
+        put(EDGE_DIM, f"edge_node_{side}", number[edges.column(side)], np.int64)
     for name, key, dtype in (("edge_association_type", "kind", np.int8),
                              ("edge_temporal_subtype", "subtype", np.int8),
                              ("edge_lag_start_days", "lag", np.int64),
@@ -3618,26 +3843,26 @@ def _assemble(ctx, sel_a: np.ndarray, sel_m: np.ndarray, edges: list, links,
                              ("edge_status", "status", np.int8),
                              ("edge_pending_reason", "pending", np.uint8),
                              ("edge_extent_provisional", "provisional", bool)):
-        put(EDGE_DIM, name, [r[key] for r in edges], dtype)
-    put(EDGE_DIM, "edge_n_witnesses", [len(r["witnesses"]) for r in edges], np.int64)
+        put(EDGE_DIM, name, edges.column(key), dtype)
+    put(EDGE_DIM, "edge_n_witnesses", edges.witness_counts(), np.int64)
     put(EDGE_DIM, "edge_n_phases",
         [-1 if links is None else n_phases.get(k, 0) for k in range(n_edges)], np.int64)
-    put(EDGE_DIM, "edge_interval_intersection_days", [r["i"] for r in edges], np.int64)
-    put(EDGE_DIM, "edge_interval_union_days", [r["u"] for r in edges], np.int64)
+    put(EDGE_DIM, "edge_interval_intersection_days", edges.column("i"), np.int64)
+    put(EDGE_DIM, "edge_interval_union_days", edges.column("u"), np.int64)
     for j, name in enumerate(_EDGE_COUNTS[2:]):
-        put(EDGE_DIM, name, [r["counts"][j] for r in edges], np.int64)
+        put(EDGE_DIM, name, edges.column("counts", j), np.int64)
     area_unit = "km2" if ctx.grid is not None else "m2"
     for j, name in enumerate(_EDGE_AREAS):
-        put(EDGE_DIM, name, [r["areas"][j] for r in edges], np.float64,
+        put(EDGE_DIM, name, edges.column("areas", j), np.float64,
             {"units": f"{area_unit} day"})
     for j, name in enumerate(("edge_piece_area_a", "edge_cell_area_a", "edge_unit_area")):
-        put(EDGE_DIM, name, [r["constants"][j] for r in edges], np.float64, {"units": area_unit})
+        put(EDGE_DIM, name, edges.column("constants", j), np.float64, {"units": area_unit})
     for j, name in enumerate(("edge_weight_m", "edge_volume_native_m")):
-        put(EDGE_DIM, name, [r["constants"][3 + j] for r in edges], np.float64, {"units": "m3"})
+        put(EDGE_DIM, name, edges.column("constants", 3 + j), np.float64, {"units": "m3"})
     for j, name in enumerate(_EDGE_VOLUMES):
-        put(EDGE_DIM, name, [r["volumes"][j] for r in edges], np.float64, {"units": "m3 day"})
+        put(EDGE_DIM, name, edges.column("volumes", j), np.float64, {"units": "m3 day"})
     # totals deduplicated: each (key, day) counts once, whatever edges share it
-    found = _union_totals(edges)
+    found = edges.take_unions()
     column = ctx.column is not None
     for name, kind, unit_, applies in (
             (_UNIONS[0], "air", f"{area_unit} day", True),
@@ -3647,16 +3872,17 @@ def _assemble(ctx, sel_a: np.ndarray, sel_m: np.ndarray, edges: list, links,
             (_VOLUME_UNIONS[1], "vol_q", "m3 day", column)):
         total = found[kind] if applies else np.nan
         ds[name] = ((), np.float64(total), {"units": unit_})
-    wit = _witness_columns(edges)
+    wit = edges.take_witnesses()
     put(WITNESS_DIM, "witness_edge", wit["edge"], np.int64)
-    put(WITNESS_DIM, "witness_unit", wit[0], np.int64)
-    put(WITNESS_DIM, "witness_day_a", np.asarray(A.times)[wit[1]], "datetime64[ns]")
-    put(WITNESS_DIM, "witness_day_m", np.asarray(M.times)[wit[2]], "datetime64[ns]")
-    for j, name in enumerate(("witness_valid_a", "witness_valid_m", "witness_joined_gap_a",
-                              "witness_joined_gap_m", "witness_filled_a", "witness_filled_m")):
-        put(WITNESS_DIM, name, wit[3 + j], bool)
-    for j, name in enumerate(("witness_fraction_a", "witness_fraction_m")):
-        put(WITNESS_DIM, name, wit[9 + j].astype(np.float32),
+    put(WITNESS_DIM, "witness_unit", wit["unit"], np.int64)
+    put(WITNESS_DIM, "witness_day_a", np.asarray(A.times)[wit.pop("day_a")], "datetime64[ns]")
+    put(WITNESS_DIM, "witness_day_m", np.asarray(M.times)[wit.pop("day_m")], "datetime64[ns]")
+    for name, key in (("witness_valid_a", "valid_a"), ("witness_valid_m", "valid_m"),
+                      ("witness_joined_gap_a", "gap_a"), ("witness_joined_gap_m", "gap_m"),
+                      ("witness_filled_a", "filled_a"), ("witness_filled_m", "filled_m")):
+        put(WITNESS_DIM, name, wit[key], bool)
+    for x in ("a", "m"):
+        put(WITNESS_DIM, f"witness_fraction_{x}", wit[f"fraction_{x}"],
             np.float32, {"units": "1", "long_name": "fraction of the unit with the side present "
                                                      "(NaN: native side)"})
     rows = sorted((k + 1, *rest) for k, *rest in (links or ()))
@@ -3672,11 +3898,8 @@ def _assemble(ctx, sel_a: np.ndarray, sel_m: np.ndarray, edges: list, links,
         # the evidence of every tracked node (-1 on a node of cell events), the units
         # of each edge and the measure of each node in each witness unit
         def per_node(field):
-            out = []
-            for r in nodes:
-                info = trk[r["s"]]
-                out.append(-1 if info is None else int(getattr(info, field)[r["k"]]))
-            return out
+            return both(lambda s_, _d, k: np.full(k.size, -1) if trk[s_] is None
+                        else np.asarray(getattr(trk[s_], field))[k])
 
         for name, field in (("node_member_cell_days", "member"),
                             ("node_morphology_cell_days", "morph"),
@@ -3688,14 +3911,14 @@ def _assemble(ctx, sel_a: np.ndarray, sel_m: np.ndarray, edges: list, links,
                 if "cell_days" in name else
                 {"units": "days", "long_name": "days (-1: node of cell events)"})
         put(NODE_DIM, "node_tracked_reason",
-            [(tracked_bits or {}).get((r["s"], r["k"]), 0) for r in nodes], np.uint8,
+            [(tracked_bits or {}).get((s_, k), 0) for s_, _d, order in sides
+             for k in order.tolist()], np.uint8,
             {"flag_masks": np.array([1, 2, 4, 8], np.uint8),
              "flag_meanings": TRACKED_REASON_MEANINGS})
-        put(EDGE_DIM, "edge_n_units", [r["n_units"] for r in edges], np.int64)
-        for j, name in enumerate(("witness_measure_a", "witness_measure_m",
-                                  "witness_unit_measure")):
+        put(EDGE_DIM, "edge_n_units", edges.column("n_units"), np.int64)
+        for j, key in enumerate(("measure_a", "measure_m", "unit_measure")):
             unit_ = "m3" if (ctx.column is not None and j > 0) else area_unit
-            put(WITNESS_DIM, name, wit[11 + j], np.float64, {"units": unit_})
+            put(WITNESS_DIM, f"witness_{key}", wit[key], np.float64, {"units": unit_})
     for name, (n, meanings) in _CODES.items():
         ds[name].attrs.update(_coded(meanings, n, np.int8))
     ds["edge_pending_reason"].attrs.update({"flag_masks": np.array([1, 2], np.uint8),

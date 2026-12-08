@@ -1865,6 +1865,8 @@ def test_tracked_graph_reproduces_the_hand_written_case(name):
     ds = graph.dataset
     side = ds["node_side"].values
     assert {"a": int((side == 0).sum()), "m": int((side == 1).sum())} == exp.n_nodes
+    counted = json.loads(ds.attrs["execution_summary"])["counts"]
+    assert (counted["E"], counted["K"]) == (ds.sizes["edge"], ds.sizes["witness"])
     for s_ in ("a", "m"):
         if f"n_frozen_events_{s_}" in ds.attrs:
             assert ds.attrs[f"n_frozen_events_{s_}"] == exp.frozen[s_]
@@ -3593,11 +3595,347 @@ def test_invariant_11_has_no_absolute_slack_on_tiny_areas():
 def test_two_witnesses_with_the_same_keys_are_an_internal_error():
     """(edge, unit, day A, day M) is unique by construction; a repeat
     would leave the order to the other fields (and to NaN), so it is refused."""
-    from xhw._coupling import _witness_columns, _Witnesses
+    from xhw._coupling import _WITNESS_FIELDS, _sorted_witnesses
 
     nan = float("nan")
-    w = (0, 3, 3, True, True, False, False, False, False, nan, nan)
+    dtype = np.dtype(list(_WITNESS_FIELDS[:11]))
+    late = (0, 4, 4, True, True, False, False, False, False, nan, nan)
+    soon = (0, 3, 3, True, True, False, False, False, False, nan, nan)
     with pytest.raises(InvariantError, match="share unit and days"):
-        _witness_columns([{"witnesses": _Witnesses([w, w])}])
-    one = _witness_columns([{"witnesses": _Witnesses([w])}, {"witnesses": _Witnesses([])}])
-    assert one["edge"].tolist() == [1] and one[1].tolist() == [3]
+        _sorted_witnesses(np.array([soon, late, soon], dtype), np.array([3]))
+    # the same keys in two edges are two witnesses; each edge is sorted on its own
+    out = _sorted_witnesses(np.array([late, soon, soon], dtype), np.array([2, 1]))
+    assert out["day_a"].tolist() == [3, 4, 3]
+
+
+def test_the_graph_does_not_depend_on_the_block_of_the_edge_store(monkeypatch):
+    """The edges are stored by blocks (memory); order, witnesses and float sums must not see
+    where a block ends."""
+    import xhw._coupling as module
+
+    def built(case):
+        """The graph with the counts of its summary: the estimate does depend on the block."""
+        graph = grid_build(case)
+        counts = {k: v for k, v in summary(graph).items() if not k.startswith("estimated_bytes")}
+        return graph.dataset.assign_attrs(execution_summary=json.dumps(counts))
+
+    whole = {name: built(case) for name, case in GRID.items()}
+    assert max(ds.sizes["edge"] for ds in whole.values()) > 2
+    for size in (1, 2):
+        monkeypatch.setattr(module, "_EDGE_BLOCK", size)
+        for name, case in GRID.items():
+            xr.testing.assert_identical(built(case), whole[name])
+
+
+@pytest.mark.parametrize("size", [1, 7, 4096])
+def test_the_edge_store_keeps_the_order_of_the_sums_and_of_the_witnesses(size, monkeypatch):
+    """Against the plain definition: a dict ``(key, day) -> value``
+    over the edges in the order of the graph (first place, last value) and Python's ``sum``;
+    sorted tuples for the witnesses. The edges arrive in another order, the first one without
+    witnesses (no builder gives one today), and the sum depends on the order."""
+    import xhw._coupling as module
+
+    monkeypatch.setattr(module, "_EDGE_BLOCK", size)
+    rng = np.random.default_rng(5)
+    n = 60
+    id_a, id_m = rng.permutation(n) + 1, rng.permutation(n) + 1
+    rows = []
+    for k in range(n):
+        days = rng.permutation(12)[:rng.integers(0, 9)].astype(np.int64)
+        wit = [] if k == 0 else [
+            (int(u), int(d), int(d), True, bool(d % 2), False, False, False, False, 0.5,
+             float("nan"), float(k), float(d), 1.0)
+            for u in rng.permutation(3) for d in rng.permutation(5)[:2]]
+        value = float(rng.normal() * 10.0 ** rng.integers(-12, 12))
+        rows.append({
+            "a": k, "m": n - 1 - k, "kind": 0, "subtype": 0, "lag": -k, "uncertain": False,
+            "in_window": 1, "sep": -1, "status": 0, "pending": 0, "provisional": False, "i": 1,
+            "u": 1, "counts": list(range(k, k + 13)), "constants": (value,) * 5,
+            "areas": [value] * 6, "volumes": [-0.0] * 3, "n_units": 3, "witnesses": wit,
+            "union": [("air", ((k % 4, 0),), value, days), ("sea_n", (k % 4, 0), value, days),
+                      ("sea_q", (k % 3,), value / 3, np.arange(k % 5)),
+                      # they cancel: even the compensated sum of Python depends on the order
+                      ("vol_q", (k, 0), (1e32, 1e16, 1.0, -1e32, -1e16)[k % 5], np.arange(1))]})
+    graph_order = sorted(rows, key=lambda r: (id_a[r["a"]], id_m[r["m"]]))
+    want = {}
+    for kind in ("air", "sea_n", "sea_q", "vol_n", "vol_q"):
+        found = {}
+        for r in graph_order:
+            for kind_, key, value, days in r["union"]:
+                if kind_ == kind:
+                    found.update({(key, d): value for d in days.tolist()})
+        want[kind] = float(sum(found.values()))
+        if kind == "vol_q":              # the case can tell the order of arrival
+            assert want[kind] != float(sum(r["union"][3][2] for r in rows))
+    table = [(e, *w) for e, r in enumerate(graph_order, 1) for w in sorted(r["witnesses"])]
+    lags = [r["lag"] for r in graph_order]
+
+    store = module._EdgeStore(n, n, tracked=True)
+    store.extend(rows)
+    store.finish(id_a, id_m)
+    assert store.column("lag").tolist() == lags
+    assert np.signbit(store.column("volumes", 2)).all()
+    got = store.take_unions()
+    assert {k: v.hex() for k, v in got.items()} == {k: v.hex() for k, v in want.items()}
+    wit = store.take_witnesses()
+    names = ("edge", *(name for name, _t in module._WITNESS_FIELDS))
+    assert set(wit) == set(names)
+    for j, name in enumerate(names):
+        np.testing.assert_array_equal(wit[name], [row[j] for row in table])
+
+
+# --- check_invariants by blocks -------------------------------------------------------------------
+
+@pytest.mark.parametrize("size", [1, 3, 8, 1 << 16])
+def test_the_block_helpers_follow_their_plain_definitions(size, monkeypatch):
+    """Against sets, dicts and sorted tuples, with rows in and out of order, repeated rows,
+    edges without rows and an edge longer than the block."""
+    import xhw._coupling as module
+
+    monkeypatch.setattr(module, "_CHECK_BLOCK", size)
+    rng = np.random.default_rng(11)
+    n = 9
+    verdicts = set()
+    for trial in range(60):
+        k = int(rng.integers(0, 40))
+        edge = rng.choice([1, 3, 3, 3, 3, 4, 8], k).astype(np.int64)
+        unit = rng.integers(0, 3, k)
+        stamp = np.datetime64("2001-01-01T00", "ns") + rng.integers(0, 96, k).astype(
+            "timedelta64[h]")
+        rows = sorted(zip(edge.tolist(), unit.tolist(), stamp.tolist()))
+        if trial % 3:                            # sorted; then also without repeated days
+            if trial % 3 == 2:
+                rows = list({(e, u, s // (86400 * 10**9)): (e, u, s) for e, u, s in rows}.values())
+            edge, unit = (np.array([r[j] for r in rows], np.int64) for j in (0, 1))
+            stamp = np.array([r[2] for r in rows], "datetime64[ns]")
+        day = stamp.astype("datetime64[D]").astype(np.int64)
+        keys = list(zip(edge.tolist(), unit.tolist(), day.tolist()))
+        verdict = keys == sorted(set(keys))
+        verdicts.add(verdict)
+        assert module._strictly_increasing(edge, unit, stamp) == verdict
+
+        days, seen, stops = np.zeros(n, np.int64), [], [0]
+        for at, first, stop in module._edge_blocks(edge, n):
+            index = np.arange(edge.size)[at]
+            assert first >= stops[-1] and stop > first
+            stops.append(stop)
+            e = edge[at] - 1 - first
+            assert e.min() >= 0 and e.max() < stop - first
+            assert index.size <= size or np.unique(e).size == 1
+            seen += index.tolist()
+            order, start, of = module._distinct(e, day[at])
+            assert sorted(order.tolist()) == list(range(e.size)) and start.size == of.size
+            days[first:stop] = np.bincount(of, minlength=stop - first)
+        assert seen == sorted(range(edge.size), key=lambda r: edge[r])     # stable: table order
+        assert days.tolist() == [len({d for e, _u, d in keys if e == x}) for x in range(1, n + 1)]
+    assert verdicts == {True, False}
+
+    numbers = np.array([4, 2, 9, 2], np.int64)                    # 2 is repeated: the last row
+    assert module._node_rows(numbers, np.array([2, 9, 0, 5, 10, 4])).tolist() == [
+        3, 2, -1, -1, -1, 0]
+    assert module._node_rows(numbers[:0], np.array([1])).tolist() == [-1]
+
+
+@pytest.mark.parametrize("column,edit,match", [
+    ("witness_day_a", lambda v: v[::-1].copy(), "not unique and sorted"),
+    ("witness_valid_a", lambda v: np.r_[v[:-1], ~v[-1:]], "invariant 10: contact days with joint"),
+    ("edge_contact_days", lambda v: v + 1, "invariant 9: contact days differ"),
+    ("witness_unit", lambda v: v + 1, r"witness rows \[0, 1, 2, 3, 4\] lie in a unit"),
+])
+def test_the_verdict_does_not_depend_on_the_block_of_the_check(column, edit, match, monkeypatch):
+    """The whole message, with the first rows it names, for an error in any block."""
+    import xhw._coupling as module
+
+    graph = build(CASES["f8-membership"])
+    assert graph.dataset.sizes["witness"] > 5
+    broken = CouplingGraph.from_dataset(edited(graph, **{column: edit}))
+    with pytest.raises(InvariantError, match=match) as whole:
+        broken.check_invariants()
+    for size in (1, 2, 5):
+        monkeypatch.setattr(module, "_CHECK_BLOCK", size)
+        graph.check_invariants()
+        with pytest.raises(InvariantError) as found:
+            broken.check_invariants()
+        assert str(found.value) == str(whole.value)
+
+
+@pytest.mark.parametrize("number", [0, 100])
+def test_a_tracked_witness_of_a_missing_edge_is_only_that_error(number):
+    """It was an IndexError of the measures check (100) or brought derived errors (0)."""
+    graph = tracked_build(TRACKED_REAL["f9r-split"])
+    ds = edited(graph, witness_edge=lambda v: np.r_[v[:-1], v[-1:] * 0 + number])
+    with pytest.raises(InvariantError) as found:
+        CouplingGraph.from_dataset(ds).check_invariants()
+    assert str(found.value) == "invariant 9: a witness refers to a missing edge"
+
+
+@pytest.mark.parametrize("size", [1, 4, 1 << 16])
+def test_the_measures_of_each_edge_are_added_in_table_order(size, monkeypatch):
+    """Two edges with interleaved rows, a NaN and values that cancel: the sum depends on the
+    order, and the expected ones are written by hand."""
+    import xhw._coupling as module
+
+    monkeypatch.setattr(module, "_CHECK_BLOCK", size)
+    measure = np.array([1e16, 1.0, 1.0, 1e16, -1e16, -1e16, np.nan, 3.0])
+    on = np.ones(8, bool)
+    v = {"edge_number": np.array([1, 2]), "edge_n_units": np.array([2, 1]),
+         "edge_association_type": np.full(2, module.CONCURRENT),
+         "witness_edge": np.array([1, 2, 1, 2, 1, 2, 1, 2]),
+         "witness_unit": np.array([0, 5, 1, 5, 0, 5, 1, 5]),
+         "witness_valid_a": on, "witness_valid_m": on, "witness_unit_measure": on * 1.0,
+         "witness_measure_a": measure, "witness_measure_m": on * 1.0,
+         "edge_area_time_numerator_m": np.array([4.0, 4.0])}
+    graph = SimpleNamespace(coupling=SimpleNamespace(spatial_rule="same_support"))
+
+    def problems(numerator):
+        found = []
+        module._check_tracked_witnesses(
+            graph, v | {"edge_area_time_numerator_a": np.array(numerator)},
+            lambda ok, number, text: None if np.all(ok) else found.append(text))
+        return found
+
+    # (1e16 + 1) - 1e16 = 0 and (1 + 1e16) - 1e16 + 3 = 3; the exact sums are 1 and 4
+    negative = "witness_measure_a is negative"                  # the price of cancelling
+    assert problems([0.0, 3.0]) == [negative]
+    for other in ([1.0, 3.0], [0.0, 4.0]):
+        assert problems(other) == [negative, "edge_area_time_numerator_a != the measures of its "
+                                   "contact witnesses valid on both sides"]
+
+
+# --- the budget against the measured allocation ---------------------------------------------------
+
+def _every(n, step, length, first=1):
+    return tuple((first + step * k, first + step * k + length - 1) for k in range(n))
+
+
+def _measured(build_):
+    """(peak allocated by `build_`, its execution summary); the inputs already exist."""
+    import gc
+    import tracemalloc
+
+    gc.collect()
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        graph = build_()
+        peak = tracemalloc.get_traced_memory()[1] - before
+    finally:
+        tracemalloc.stop()
+    return peak, summary(graph)
+
+
+@pytest.mark.parametrize("air,sea,cells,last,invalid,linked", [
+    pytest.param(((1, 3),), (), 1500, 5, (), False, id="nodes-without-edges"),
+    pytest.param(((1, 3),), ((1, 5),), 1500, 8, (), True, id="short-contacts-and-links"),
+    pytest.param(_every(40, 8, 5), _every(40, 8, 5), 40, 325, (), True, id="several-per-cell"),
+    pytest.param(((1, 498),), ((1, 498),), 150, 500, (), False, id="many-witnesses"),
+    # 12 000 witnesses, but 4 million days of the marine parents (the estimate was a fifth of it)
+    pytest.param(_every(200, 5, 3), ((1, 1003),), 20, 1005, (), False, id="long-marine-event"),
+    pytest.param(((1, 3),), ((6, 10),), 1500, 12, (4,), False, id="pending"),
+    pytest.param(((3, 5),), ((3, 8),), 1, 16000, (), False, id="one-cell-and-a-long-axis"),
+])
+def test_the_estimate_covers_the_measured_allocation(air, sea, cells, last, invalid, linked):
+    """Conservative in the cases that stress each part, and not by an order of magnitude."""
+    def side(name, runs, domain, bad=()):
+        specs = tuple(CellSpec(f"c{k}", runs, lat=0.0, lon=0.001 * k, invalid=bad)
+                      for k in range(cells))
+        made = make_side(name, specs, last=last, run_id=f"mem-{name}", domain=domain).fixture
+        return made.mask, made.catalog
+
+    sides = side("a", air, "air_over_ocean", invalid), side("m", sea, "ocean")
+    spec = xhw.CouplingSpec(strategy="event_first", phenomena=("ahw", "mhw"),
+                            spatial_rule="same_support", spatial_params=(),
+                            lag_window_days=(-10, 10), membership_basis="event_membership",
+                            min_phase_days=1, matching="many_to_many", max_separation_days=3)
+    phases = xhw.build_compound_phases(*sides, dataclasses.replace(
+        spec, strategy="mask_first", max_separation_days=None)) if linked else None
+    peak, s = _measured(lambda: build_coupling_graph(*sides, spec, phases=phases))
+    assert (s["counts"]["P"] > 0) == linked
+    assert (s["outcomes"].get("precedence_pending", 0) > 0) == bool(invalid)
+    assert peak <= s["estimated_bytes"] <= 6 * peak, (peak, s["estimated_bytes_by_part"])
+
+
+@pytest.mark.parametrize("n_air,n_sea,layers,last,event", [
+    pytest.param((32, 32), (32, 32), None, 511, (3, 5), id="grid-one-piece-per-unit"),
+    pytest.param((31, 31), (32, 32), None, 300, (3, 5), id="grid-several-pieces"),
+    # 100 000 (unit, air cell, voxel) tuples and one edge
+    pytest.param((25, 40), (1, 1), 100, 4, (1, 3), id="column-with-many-pieces"),
+    pytest.param((12, 12), (12, 12), 12, 200, (3, 5), id="column-on-a-table"),
+])
+def test_the_estimate_covers_the_states_and_the_geometry(n_air, n_sea, layers, last, event):
+    """One event per side, so that only the dense arrays and the table
+    count."""
+    def edges(n):
+        return np.linspace(0.0, 8.0, n + 1)
+
+    def side(name, shape, **kw):
+        index = (0,) * (3 if "z_edges" in kw else 2)
+        fixture, _ = real_side(name, (GCell(index, (event,), ("E",)),), lat_edges=edges(shape[0]),
+                               lon_edges=edges(shape[1]), last=last, run_id=f"dense-{name}", **kw)
+        return fixture.mask, fixture.catalog
+
+    sea = {} if layers is None else {"z_edges": np.arange(layers + 1.0), "area_m2": 100.0}
+    sides = side("a", n_air), side("m", n_sea, **sea)
+    table = xhw.build_overlap_table(sides[0][0], sides[1][0])
+    params = [("grid", table.checksum), ("remap", "fractional_coverage"),
+              ("binarization_threshold", 0.5)]
+    if layers is not None:
+        params += [("depth_min_m", 0.0), ("depth_max_m", float(layers)),
+                   ("column_threshold", 0.5), ("min_vertical_coverage", 0.5)]
+    spec = xhw.CouplingSpec(
+        strategy="event_first", phenomena=("ahw", "mhw"),
+        spatial_rule="coupling_grid" if layers is None else "column_projection",
+        spatial_params=tuple(params), lag_window_days=(-10, 10),
+        membership_basis="event_membership", min_phase_days=1, matching="many_to_many",
+        max_separation_days=1)
+    peak, s = _measured(lambda: build_coupling_graph(
+        *sides, spec, overlap=table, tolerance=0.0, max_working_bytes=1 << 40))
+    assert peak <= s["estimated_bytes"] <= 6 * peak, (peak, s["estimated_bytes_by_part"])
+
+
+def test_the_estimate_of_a_narrow_window_counts_the_whole_catalogs():
+    """W has no event, the catalogs hold 2000 each; and the published estimate is
+    a budget that the same build accepts."""
+    cells = (CellSpec("c", _every(1000, 4, 1)), CellSpec("d", _every(1000, 4, 1), lon=-77.0))
+    sides = tuple((f.mask, f.catalog) for f in (
+        make_side(name, cells, last=4001, run_id=f"narrow-{name}", domain=domain,
+                  min_days=1).fixture for name, domain in (("a", "air_over_ocean"),
+                                                           ("m", "ocean"))))
+    spec = xhw.CouplingSpec(strategy="event_first", phenomena=("ahw", "mhw"),
+                            spatial_rule="same_support", spatial_params=(),
+                            lag_window_days=(-10, 10), membership_basis="event_membership",
+                            min_phase_days=1, matching="many_to_many", max_separation_days=0)
+    day = (ORIGIN + np.timedelta64(3, "D")).astype("datetime64[ns]")
+
+    def run(**kw):
+        return build_coupling_graph(*sides, spec, window=(day, day), **kw)
+
+    peak, s = _measured(run)
+    assert s["counts"]["N"] == 0 and s["counts"]["N_max"] == 4000
+    assert peak <= s["estimated_bytes"]
+    run(max_working_bytes=s["estimated_bytes"])
+
+
+@pytest.mark.parametrize("pieces", [1, 4])
+def test_the_remap_estimate_covers_one_block(pieces):
+    """``remap_states`` alone, while the previous band (state, validity
+    and fraction, 6 B per unit-day) is alive; with one piece per unit the temporaries per unit
+    weigh the most."""
+    import gc
+    import tracemalloc
+
+    import xhw._coupling as module
+
+    T, U = 512, 1024
+    P = U * pieces
+    state, valid = np.zeros((T, P), np.int8), np.ones((T, P), bool)
+    gc.collect()
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        module.remap_states(state, valid, np.arange(P), np.arange(0, P, pieces), np.ones(P),
+                            np.full(U, float(pieces)), 0.5, (0, 1, 2, 3))
+        peak = tracemalloc.get_traced_memory()[1] - before + 6 * T * U
+    finally:
+        tracemalloc.stop()
+    assert peak <= module._REMAP_UNIT_DAY_BYTES * T * U + module._REMAP_BLOCK_BYTES * T * P

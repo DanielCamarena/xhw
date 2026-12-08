@@ -60,6 +60,38 @@ def test_interior_short_run_is_never_recorded_even_in_monitoring():
     monitoring.check_against(fixture.mask)
 
 
+def test_event_dates_outside_the_time_axis_of_the_mask_are_rejected():
+    fixture = f1_point_mhw()
+    ds = fixture.catalog.to_dataset().copy(deep=True)
+    for name in ("start", "end"):                # 12 h later: in the window, between two days
+        ds[name] = ds[name].copy(data=ds[name].values + np.timedelta64(12, "h"))
+    with pytest.raises(xhw.ValidationError, match="dates not in mask"):
+        xhw.EventCatalog.from_dataset(ds).check_against(fixture.mask)
+
+
+def test_check_against_keeps_no_memory_per_day_of_the_axis():
+    """NumPy 2.2.0 to 2.3.0 do not free 160 B for every date used as a key of a dict."""
+    import gc
+    import tracemalloc
+
+    from _coupling_fixtures import CellSpec, make_side
+
+    days = 4000
+    fixture = make_side("a", (CellSpec("c0", ((3, 5),), lat=0.0, lon=0.0),), last=days,
+                        run_id="leak", domain="air_over_ocean").fixture
+    fixture.catalog.check_against(fixture.mask)  # what is cached once is not a leak
+    gc.collect()
+    tracemalloc.start()
+    try:
+        for _ in range(3):
+            fixture.catalog.check_against(fixture.mask)
+        gc.collect()
+        kept = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert kept < 16 * days, kept
+
+
 def test_wrong_censoring_is_detected_against_mask():
     mask = f4_line().mask
     rows = [((0,), 1, 5, 5, 5, 0, False, False, 0, True, False),

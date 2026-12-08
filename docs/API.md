@@ -202,7 +202,7 @@ phases.check_invariants()
 ### build_coupling_graph
 
 ```python
-xhw.build_coupling_graph(ahw, mhw, coupling: 'CouplingSpec', *, window=None, pairs: 'PairsTable | None' = None, overlap: 'OverlapTable | None' = None, tolerance: 'float | None' = None, phases: 'CompoundPhase | None' = None, provenance: 'Provenance | None' = None, time_matching: 'str | None' = None, on_day_definition_mismatch: 'str' = 'warn', max_working_bytes: 'int' = 536870912, tile_cells: 'int | None' = None) -> 'CouplingGraph'
+xhw.build_coupling_graph(ahw, mhw, coupling: 'CouplingSpec', *, window=None, pairs: 'PairsTable | None' = None, overlap: 'OverlapTable | None' = None, tolerance: 'float | None' = None, phases: 'CompoundPhase | None' = None, provenance: 'Provenance | None' = None, time_matching: 'str | None' = None, on_day_definition_mismatch: 'str' = 'warn', max_working_bytes: 'int' = 4294967296, tile_cells: 'int | None' = None) -> 'CouplingGraph'
 ```
 
 Event-first association graph (`event_first`, `max_separation_days` required). Each side is an `(XMask, EventCatalog)` tuple with a `point_temporal` catalog or a `TrackedSide`. Edges are concurrences and precedences with at most `max_separation_days` days strictly between; `lag_window_days` only sets `edge_lag_in_window`. A precedence that a censored start or end leaves open is `pending`: the limit then applies to the separations still possible, so its observed `edge_separation_days` may be larger; every node gets a search status. `phases` optionally links concurrences to a compatible CompoundPhase. Stops with `MemoryError` before exceeding `max_working_bytes` (an estimate); `tile_cells` bands the coupling_grid build with an identical result. Eager. Descriptive only: association and precedence are not causation.
@@ -285,7 +285,7 @@ Inspection properties: `dataset`, `phase_link_status`.
 Public methods (inherited serialization methods included):
 
 ```python
-check_against(self, ahw, mhw, *, pairs: 'PairsTable | None' = None, overlap: 'OverlapTable | None' = None, phases: 'CompoundPhase | None' = None, max_working_bytes: 'int' = 536870912, tile_cells: 'int | None' = None) -> 'None'
+check_against(self, ahw, mhw, *, pairs: 'PairsTable | None' = None, overlap: 'OverlapTable | None' = None, phases: 'CompoundPhase | None' = None, max_working_bytes: 'int' = 4294967296, tile_cells: 'int | None' = None) -> 'None'
 check_invariants(self) -> 'None'
 edge_view(self, edge_number: 'int') -> 'xr.Dataset'
 from_dataset(ds: 'xr.Dataset', *, copy: 'bool' = False) -> 'CouplingGraph'
