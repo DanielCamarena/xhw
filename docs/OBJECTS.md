@@ -20,15 +20,34 @@ refer to the chosen input layer, not a freely selected comparison layer.
 
 ```python
 default = xhw.SpatialRecipe.default()
-# exceedance -> segment (faces, size >= 4 grid cells) -> persist
+# exceedance -> segment (faces, size >= 4 grid cells)
 patches = xhw.build_objects(mask, recipe=default)
 assert patches.has_label and not patches.has_track
 ```
 
-The default has **no track step**. `persist` applies per-cell persistence to the
-working geometry and inherits the mask's duration/gap rules. Spatial filtering
-before persistence can differ from spatial filtering of already detected temporal
-events. Order is part of the scientific configuration.
+The default has **no duration rule and no track step**: a patch may last a single day, so
+it is a connected area above the threshold, not yet a heatwave. The question decides what to
+add:
+
+| Question | Recipe | What must last |
+|---|---|---|
+| Which connected areas are above the threshold each day? | `exceedance → segment` (default) | Nothing |
+| Which areas do cells already in an event form? | `event_membership → segment` | Each cell, with the duration and gap of the mask's definition |
+| Which connected heatwaves lasted at least 5 days? | `exceedance → segment → track(min_duration_days=5)` | The connected object; its cells may last less |
+
+The second and the third differ when a heatwave moves: a patch 3 cells wide that advances
+one cell per day exists for as long as it moves, but no cell stays above the threshold more
+than 3 days. The second recipe removes it and the third keeps it.
+
+```python
+by_cell = xhw.SpatialRecipe(input_layer="event_membership", steps=(xhw.RecipeStep.segment(),))
+by_object = xhw.SpatialRecipe(input_layer="exceedance", steps=(
+    xhw.RecipeStep.segment(), xhw.RecipeStep.track(min_duration_days=5)))
+```
+
+In the three, every daily patch keeps the minimum size. A `persist` step after `segment`
+(the default up to xHW 0.1) applies per-cell persistence to the patches and can leave patches
+smaller than the minimum. Order is part of the scientific configuration.
 
 ## Connectivity and filters
 
@@ -67,6 +86,23 @@ The first panel remains the original membership, while changes are recorded in
 `added` and `removed`. The recipe is illustrative, not a recommended morphology
 for every ocean region.*
 
+`close` also smooths edges and can join two patches. To fill only what a patch encloses, add
+`fill_holes` right after `segment`:
+
+```python
+filled = xhw.SpatialRecipe(input_layer="exceedance", steps=(
+    xhw.RecipeStep.segment(), xhw.RecipeStep.fill_holes(max_cells=4)))
+```
+
+A hole is a group of valid cells outside the patches that **one** patch encloses completely.
+It is left as it is when it reaches land, a missing value or the edge of the grid, when it
+also touches another patch, or when it has more than `max_cells` cells. Filling never joins
+patches, moves an outer edge or removes a cell. With 4-neighbour patches a diagonal opening
+connects the inside with the outside; with 8-neighbour patches it does not. `max_cells` has no
+default: it depends on the resolution, and a large hole can be a real structure such as a cold
+eddy. The filled cells were not above the threshold; `added` records them. Surfaces with a
+connectivity footprint only.
+
 For volumes, `vertical_gap_m` connects cells if the intervening layer thickness
 fits the physical limit in both columns. Adjacent layers touch at gap zero.
 Decimated levels and approximate thickness can change which voxels connect;
@@ -88,7 +124,7 @@ objects.check_invariants()
 objects.check_against(mask)
 ```
 
-The track step must be last and directly follow segmentation. Overlap uses the
+The track step must be last and directly follow segmentation (or its `fill_holes`). Overlap uses the
 **same grid cells**; it does not advect a patch or link by distance alone.
 
 | `link_measure` | Formula, with shared measure I and source/target sizes A/B |
@@ -100,8 +136,19 @@ The track step must be last and directly follow segmentation. Overlap uses the
 
 The comparator is inclusive `>=`. Threshold zero still requires positive shared
 measure. `max_gap_days` permits object disappearance and reappearance; this is
-independent of the detector's temporal gap at a cell. State the track duration
-filter separately from temporal persistence. Retrospective IDs use the complete
+independent of the detector's temporal gap at a cell. With a gap, `join_rule` sets what
+comes first (# = the object is present, 5 days of minimum duration and gaps of 2):
+
+| Days | `join_then_qualify` (default) | `qualify_then_join` (order of Hobday et al. 2016) |
+|---|---|---|
+| `###·###` | One track of 7 days | None |
+| `###··#####` | One track of 10 days | One track of 5 days |
+| `#####·#####` | One track of 11 days | One track of 11 days |
+
+The first suits gaps that are failures of observation; the second requires every joined run
+to last the minimum duration by itself. `qualify_then_join` with a gap is retrospective only:
+in monitoring, the day an object reappears its new run has no known duration yet. State the
+track duration filter separately from temporal persistence. Retrospective IDs use the complete
 analysis window; monitoring assigns IDs forward under dominance/tie/branch rules.
 Successive calls are complete-window computations, not a persistent tracker service.
 
@@ -124,7 +171,7 @@ nodes = graph.members(spacetime_event=3)  # object-row indices, not a Dataset
 
 The event number in this snippet refers to the constructed tutorial; in another
 case obtain it from `graph.dataset.event_number`. The default `LinkPolicy` is
-inferred from the recipe's track step, or uses any-positive-overlap linking for
+inferred from the recipe's track step (its `join_rule` included), or uses any-positive-overlap linking for
 objects without tracking. Explicitly changing policy can change the genealogy.
 
 | Element | Meaning |

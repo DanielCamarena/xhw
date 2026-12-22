@@ -186,7 +186,7 @@ EXPECTED_FIELDS = {
         ("floor_km2", "float | None", False),
     ],
     "RecipeStep": [
-        ("op", "Literal['persist', 'open', 'close', 'segment', 'track']", True),
+        ("op", "Literal['persist', 'open', 'close', 'segment', 'fill_holes', 'track']", True),
         ("footprint", "Footprint | None", False),
         ("min_area", "MinArea | None", False),
         ("min_duration_days", "int | None", False),
@@ -200,6 +200,7 @@ EXPECTED_FIELDS = {
                               "'target_fraction', 'shared'] | None", False),
         ("tie_rule", "Literal['lowest_id', 'largest_area'] | None", False),
         ("branch_rule", "Literal['inherit', 'terminate_and_create'] | None", False),
+        ("max_cells", "int | None", False),
     ],
     "SpatialRecipe": [
         ("input_layer", "Literal['exceedance', 'event_membership']", True),
@@ -212,6 +213,8 @@ EXPECTED_FIELDS = {
         ("dominance_measure", "Literal['overlap_smaller', 'iou', 'source_fraction', "
                               "'target_fraction', 'shared']", False),
         ("tie_rule", "Literal['lowest_id', 'largest_area']", False),
+        ("join_rule", "Literal['join_then_qualify', 'qualify_then_join']", False),
+        ("min_duration_days", "int", False),
     ],
     "LineageGraph": [
         ("_dataset", "xr.Dataset", True), ("grid", "GridSpec", True),
@@ -352,7 +355,8 @@ EXPECTED_DEFAULTS = {
                   "vertical_gap_m": "None"},
     "LineageGraph": {"schema_version": "'0.2'"},
     "LinkPolicy": {"measure": "'overlap_smaller'", "threshold": "0.0", "max_gap_days": "0",
-                   "dominance_measure": "'overlap_smaller'", "tie_rule": "'lowest_id'"},
+                   "dominance_measure": "'overlap_smaller'", "tie_rule": "'lowest_id'",
+                   "join_rule": "'join_then_qualify'", "min_duration_days": "1"},
     "MinArea": {"value": "None", "floor_km2": "None"},
     "NativeGrid": {"regridded_from": "None"},
     "ObjectField": {"schema_version": "'0.2'"},
@@ -361,7 +365,7 @@ EXPECTED_DEFAULTS = {
     "RecipeStep": {"footprint": "None", "min_area": "None", "min_duration_days": "None",
                    "max_gap_days": "None", "join_rule": "None", "min_overlap": "None",
                    "link_measure": "None", "dominance_measure": "None", "tie_rule": "None",
-                   "branch_rule": "None"},
+                   "branch_rule": "None", "max_cells": "None"},
     "SourceRef": {"version": "None", "query": "None", "checksum": "None"},
     "XMask": {"schema_version": "'0.2'"},
 }
@@ -400,7 +404,7 @@ def test_spatial_defaults():
     assert segment.min_area == area
     recipe = xhw.SpatialRecipe.default()
     assert recipe.input_layer == "exceedance"
-    assert recipe.steps == (xhw.RecipeStep.segment(), xhw.RecipeStep(op="persist"))
+    assert recipe.steps == (xhw.RecipeStep.segment(),)
     assert xhw.MinArea.none() == xhw.MinArea(kind="none")
 
 
@@ -527,12 +531,14 @@ EXPECTED_METHOD_SIGNATURES = {
     'RecipeStep.segment': ('classmethod',
         "(cls, *, footprint: 'Footprint | None' = None, "
         "min_area: 'MinArea | None' = None) -> 'RecipeStep'"),
+    'RecipeStep.fill_holes': ('classmethod', "(cls, *, max_cells: 'int') -> 'RecipeStep'"),
     'RecipeStep.track': ('classmethod',
         "(cls, *, min_overlap: 'float' = 0.0, max_gap_days: 'int' = 0, "
         "min_duration_days: 'int' = 1, link_measure: 'str | None' = None, "
         "dominance_measure: 'str | None' = None, "
         "tie_rule: 'str | None' = None, "
-        "branch_rule: 'str | None' = None) -> 'RecipeStep'"),
+        "branch_rule: 'str | None' = None, "
+        "join_rule: 'str | None' = None) -> 'RecipeStep'"),
     'RecipeStep.rule': ('method', "(self, name: 'str') -> 'str'"),
     'SpatialRecipe.default': ('classmethod', "(cls) -> 'SpatialRecipe'"),
     'SpatialRecipe.has_segment': ('property', ''),

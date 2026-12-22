@@ -322,7 +322,12 @@ def _quality_warnings(baseline, definition, pct, in_ref, doy_mode, count, domain
                      "against WMO-No. 1203)")
     if count is not None:
         inside = np.broadcast_to(domain, count.shape)
-        low = (count < recommended) & inside
+        empty = (count < baseline.min_samples) & inside
+        if empty.any():
+            notes.append(f"{100 * empty.sum() / inside.sum():.1f}% of in-domain thresholds have "
+                         f"fewer than min_samples={baseline.min_samples} samples and are empty "
+                         "(NaN): their days are not valid and no event can be detected there")
+        low = (count < recommended) & inside & ~empty
         if low.any():
             notes.append(f"{100 * low.sum() / inside.sum():.1f}% of in-domain thresholds rest on "
                          f"fewer than {recommended} samples")

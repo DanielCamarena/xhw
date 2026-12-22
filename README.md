@@ -204,7 +204,7 @@ Unknown parameters raise `ValidationError` when fitting.
 |---|---|---|---|
 | `fixed_climatology` | Day-of-year percentile over a fixed reference period (Hobday et al. 2016) | Window and smoothing from the spec | core |
 | `detrended` | Polynomial trend + annual harmonics (or a climatology of the detrended series) | `trend_degree=1`, `n_harmonics=3`, `seasonal="harmonic"` | core |
-| `shifting` | Seasonal mean over the preceding years | `window_years=30`, `min_years=10` | core |
+| `shifting` | Seasonal mean over a moving window of years: centred on each year when retrospective, only earlier years when causal | `window_years=30`, `min_years=10` | core |
 | `stl` | Seasonal-trend decomposition by LOESS (Cleveland et al. 1990) | `trend_window_days=7305`, `seasonal_window="periodic"`, `robust=0` | `engine="vectorized"` (default) or `"statsmodels"` (needed for `robust=1`; cell by cell, slow) |
 | `state_space` | Local linear trend + trigonometric seasonality (Kalman smoother) | `n_harmonics=3`, `trend_timescale_days=5600` | statsmodels (`.[dynamic]`) |
 | `gam` | Penalized spline trend + cyclic seasonal spline | `trend_splines_per_decade=1.5`, `seasonal_splines=20`, `trend_lam=seasonal_lam=0.6` | `engine="vectorized"` (default) or `"pygam"` |
@@ -214,7 +214,7 @@ Choices that apply to every method:
 
 | Field | Options | Meaning |
 |---|---|---|
-| `fit_mode` | `retrospective`, `causal` | Causal fitting uses only data available by `available_until` (`causal_scheme="cutoff"` or `"expanding"`) |
+| `fit_mode` | `retrospective`, `causal` | Causal fitting uses only data available by `available_until` (`causal_scheme="cutoff"` or `"expanding"`); only the days after that date have a threshold free of later data |
 | `in_base_correction` | `none`, `leave_one_year_out`, `mean_threshold` | Stops reference years from being judged against a threshold they helped estimate (Zhang et al. 2005); `in_base_rates` gives bootstrap rates |
 | `percentile_estimator` | `hyndman_fan_1` … `hyndman_fan_9` | Explicit sample-quantile definition (Hyndman & Fan 1996) |
 | `leap_day_policy` | `hobday_366_interp`, `calendar_doy`, `not_applicable` | How February 29 enters the day-of-year climatology |
@@ -232,13 +232,15 @@ measured differences between engines.
 
 | Step | Options |
 |---|---|
+| Default | `exceedance → segment`: connected patches of each day, at least 4 cells, no duration rule |
 | Input layer | `exceedance` (daily evidence) or `event_membership` (after temporal persistence) |
 | Connectivity | `Footprint.connected(rank)`: rank 1 = faces (4 on surfaces, 6 in volumes), rank 2/3 add edges and corners; `Footprint.disc(radius_km)`; `Footprint.explicit(offsets)`; `vertical_gap_m` for physical vertical links |
 | Morphology | `RecipeStep.morph("open" or "close", footprint)`; changed cells are kept in `added`/`removed` |
+| Holes | `RecipeStep.fill_holes(max_cells=...)`: fills what a single patch encloses, without joining patches |
 | Area filter | `MinArea.default()` (at least 4 grid cells, `kind="cells"`), `none()`, `percentile`, `domain_fraction`, `absolute_km`/`km2`/`km3` |
 | Persistence | `RecipeStep.persist(...)` per cell on the processed geometry |
-| Tracking | `RecipeStep.track(min_overlap, max_gap_days, min_duration_days, link_measure=...)`; `link_measure` is `overlap_smaller`, `iou`, `source_fraction` or `target_fraction`; `analysis_mode` is `retrospective` or `monitoring` |
-| Genealogy | `LinkPolicy(measure, threshold, max_gap_days)`; `merge_rule` is `new_event` or `survivor` |
+| Tracking | `RecipeStep.track(min_overlap, max_gap_days, min_duration_days, link_measure=..., join_rule=...)`; `link_measure` is `overlap_smaller`, `iou`, `source_fraction` or `target_fraction`; `analysis_mode` is `retrospective` or `monitoring` |
+| Genealogy | `LinkPolicy(measure, threshold, max_gap_days, join_rule)`; `merge_rule` is `new_event` or `survivor` |
 | Other tools | `partition_merges`, `ingest_objects` / `compare_objects` (external labels), `neighbor_fraction` |
 
 ---

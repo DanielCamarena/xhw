@@ -7,8 +7,9 @@ existing code, so read the entries before upgrading.
 ## 0.2.0
 
 Adds compound events and the coupling of atmospheric and marine events, and raises the
-minimum versions of Python and of the libraries. The existing API and the schema versions of
-the existing products do not change; files written by 0.1.x read the same.
+minimum versions of Python and of the libraries. It also **changes the default recipe of
+`build_objects`** (see [Changed](#changed)): a call without `recipe` gives a different result.
+Files written by 0.1.x read the same, with the same identifiers.
 
 ### Added
 
@@ -29,10 +30,26 @@ the existing products do not change; files written by 0.1.x read the same.
 - [Compound events and coupling](docs/COMPOUND.md), a new guide, and nine new entries in the
   [API reference](docs/API.md#compound-events-and-coupling).
 
-The results are descriptive: they test no significance and imply no causation.
+- **Filling holes.** `RecipeStep.fill_holes(max_cells=...)`, right after `segment`, fills the
+  cells that a single patch encloses, up to the size given. Unlike `close`, it never joins
+  patches or moves an outer edge. Surfaces with 4 or 8 neighbours.
+- **Order of duration and gap of tracked objects.** `RecipeStep.track` and `LinkPolicy` take
+  `join_rule`. `"join_then_qualify"` is what they did and stays the default;
+  `"qualify_then_join"` joins only the runs that last the minimum duration by themselves, the
+  order of Hobday et al. (2016). With a gap it is retrospective only.
+
+The compound and coupling results are descriptive: they test no significance and imply no causation.
 
 ### Changed
 
+- **Default recipe of `build_objects`.** `SpatialRecipe.default()` is now
+  `exceedance → segment`: the connected areas of each day above the threshold, of at least 4
+  cells, without a duration rule. Up to 0.1.1 it was `exceedance → segment → persist`, whose
+  per-cell persistence removes a patch that moves even if it lasts many days, and can leave
+  patches smaller than 4 cells. To get the former result, pass
+  `recipe=xhw.SpatialRecipe(input_layer="exceedance", steps=(xhw.RecipeStep.segment(),
+  xhw.RecipeStep.persist()))`; its `spec_id` is unchanged. For heatwaves of at least 5 days see
+  [the recipes by question](docs/OBJECTS.md#a-spatial-recipe-changes-the-representation).
 - **Minimum versions.** Python 3.13, NumPy 2.2, SciPy 1.16, xarray 2025.1 and pandas 2.3
   (pandas is now declared; xHW imports it directly). Extras: Dask 2025.1; for the tests,
   Matplotlib 3.10, h5netcdf 1.5 and Plotly 6.0. The rule follows the SPEC 0 recommendation of
@@ -57,13 +74,28 @@ The results are descriptive: they test no significance and imply no causation.
   `engine="h5netcdf"` (or `"netcdf4"`). Without an engine, xarray may write NETCDF3 through
   SciPy, which has no `uint8` or `int64`, and `from_dataset` then rejects the file. This
   applies to every product, not only to the new ones; the code does not change.
+- **The sampling warning says when thresholds are empty.** `fit_baseline` reported that
+  thresholds "rest on" too few samples also when they had fewer than `min_samples` and did not
+  exist. It now gives the share of empty thresholds and says that nothing can be detected there.
+  Results do not change.
+- **Causal fitting explained.** The [baseline guide](docs/BASELINES.md) now states that only the
+  days after `available_until` have a threshold free of later data, that causal `shifting`
+  needs years before the reference period, and that retrospective `shifting` uses a centred
+  window (it was described as using only the preceding years).
 - The source distribution includes this changelog, and the package metadata the project links.
 
 ### Schema versions
 
 The four new products start at schema 0.1: `CompoundPhase`, `CouplingGraph`, `PairsTable` and
-`OverlapTable`. Every other entity keeps the version it had in 0.1.0, listed in
-[its table](#schema-versions-1).
+`OverlapTable`. Two others rise, because 0.1.x does not know their new values:
+
+| Entity | Schema | What it may hold that 0.1.1 does not know |
+| --- | --- | --- |
+| `RecipeStep`, `SpatialRecipe` | 0.3 | `op="fill_holes"` with `max_cells`; `join_rule` on a track step |
+| `LinkPolicy` | 0.2 | fields `join_rule` and `min_duration_days` |
+
+xHW 0.1.x warns about the newer number and refuses a recipe that uses the new values. Every
+other entity keeps the version it had in 0.1.0, listed in [its table](#schema-versions-1).
 
 ## 0.1.1
 

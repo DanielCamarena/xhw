@@ -15,11 +15,10 @@ def seg(**overrides):
     return xhw.RecipeStep(**params)
 
 
-def test_default_recipe_is_exceedance_segment_persist_with_at_least_four_cells():
+def test_default_recipe_is_exceedance_segment_with_at_least_four_cells():
     recipe = xhw.SpatialRecipe.default()
     assert recipe.input_layer == "exceedance"
-    step, persist = recipe.steps
-    assert persist == xhw.RecipeStep.persist()       # inherits the definition's persistence
+    (step,) = recipe.steps
     assert step.op == "segment"
     assert step.footprint == xhw.Footprint(kind="connectivity", connectivity=1)
     assert step.min_area == xhw.MinArea(kind="cells", value=4.0)    

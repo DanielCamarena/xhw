@@ -517,3 +517,51 @@ def label_field(field: np.ndarray, footprint: Footprint, offsets: list[Offset],
             labels[t] = _label_graph(field[t], offsets, periodic_x)
         counts[t] = labels[t].max()
     return labels, counts
+
+
+def fill_holes(labels: np.ndarray, valid: np.ndarray, rank: int, max_cells: int,
+               periodic_x: bool) -> np.ndarray:
+    """Fill the holes of the daily patches of a surface: `labels` (T, y, x) with the cells of
+    every filled hole given the label of its patch.
+
+    `rank` is the connectivity of the patches (1: 4 neighbours, 2: 8). The background is split
+    with the complementary one (8 or 4), so a patch that closes a loop separates its inside from
+    its outside. A background group is a hole when it holds valid cells only, touches no cell
+    that is not valid (not even by a corner), does not reach the edge of the grid (longitude has
+    no edge when periodic) and all the patch cells next to it,
+    in the connectivity of the patches, belong to one patch. Holes larger than `max_cells` are
+    left. Filling one can neither join two patches nor change the first cell of a patch, so the
+    numbering of the day stays.
+    """
+    out = labels.copy()
+    steps = [(0, 1), (0, -1), (1, 0), (-1, 0)]
+    if rank >= 2:
+        steps += [(1, 1), (1, -1), (-1, 1), (-1, -1)]
+    for t in np.flatnonzero(labels.any(axis=(1, 2))):
+        day = labels[t]
+        groups = _label_rank(day == 0, 1 if rank >= 2 else 2, periodic_x)
+        k = int(groups.max())
+        size = np.bincount(groups.ravel(), minlength=k + 1)
+        hole = size <= max_cells
+        hole[0] = False
+        hole[groups[~valid[t]]] = False
+        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+            hole[groups[~shifted(valid[t], dy, dx, periodic_x, True)]] = False
+        edges = [groups[0], groups[-1]]
+        if not periodic_x:
+            edges += [groups[:, 0], groups[:, -1]]
+        for edge in edges:
+            hole[edge] = False
+        if not hole.any():
+            continue
+        low = np.full(k + 1, np.iinfo(np.int32).max, dtype=np.int64)
+        high = np.zeros(k + 1, dtype=np.int64)
+        for dy, dx in steps:
+            other = shifted(day, dy, dx, periodic_x, 0)
+            hit = hole[groups] & (other > 0)
+            np.minimum.at(low, groups[hit], other[hit])
+            np.maximum.at(high, groups[hit], other[hit])
+        hole &= low == high
+        inside = hole[groups]
+        out[t][inside] = high[groups[inside]]
+    return out

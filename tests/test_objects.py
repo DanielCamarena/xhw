@@ -102,14 +102,15 @@ def test_the_domain_fraction_uses_the_area_of_the_valid_domain_not_the_cell_coun
     assert values(half, "label")[0, 0, 0] == 1             # the single cell now survives
 
 
-def test_default_recipe_applies_the_persistence_of_the_definition_after_the_area_cut():
+def test_a_persist_step_applies_the_persistence_of_the_definition_after_the_area_cut():
     exc = np.zeros((8, 8, 8), bool)
     exc[0:3, 4:8, 0:4] = True      # 16 cells (25 %) for 3 days: survives
     exc[0:2, 0:3, 0:3] = True      # 9 cells (14 %) for 2 days: too short for min 3 days
     exc[5, 4:8, 4:8] = True        # 16 cells but only 1 day
     mask = make_mask(exc, unit_measure=True, definition=hobday(min_duration_days=3,
                                                               max_gap_days=0))
-    obj = xhw.build_objects(mask)
+    obj = xhw.build_objects(mask, recipe=recipe(xhw.RecipeStep.segment(),
+                                                xhw.RecipeStep.persist()))
     obj.check_invariants()
     obj.check_against(mask)
     kept = values(obj, "processed_mask")

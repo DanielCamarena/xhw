@@ -99,9 +99,10 @@ historical reference.
 Retrospective decomposition may use later information. Causal mode records
 `available_until`, `lag_days`, history and extrapolation limits. `cutoff` fits once;
 `expanding` uses earlier data, with method-specific refitting. The reference period
-must end no later than availability. STL and SSA need complete decomposition series;
+must end no later than availability, and only the days after `available_until` have a
+threshold free of later data: the residual percentile pools the whole reference period. STL and SSA need complete decomposition series;
 other methods tolerate observed gaps subject to sampling rules. `shifting` requires
-sufficient prior complete years, so residual sampling must reflect available history.
+sufficient prior complete years when causal; years before the reference period can provide them.
 Use GAM causal extrapolation with care: observed end effects are documented in
 [validation](VALIDATION.md). The state-space implementation uses fixed relative
 variances and an explicit trend timescale; it does not estimate an arbitrary new model.
@@ -111,8 +112,11 @@ variances and an explicit trend timescale; it does not estimate an arbitrary new
 `build_objects` executes an ordered SpatialRecipe over `exceedance` or
 `event_membership`, restricted to valid cells. It preserves the original XMask and
 records `processed_mask`, `added` and `removed`. Operations do not commute.
-The default is `exceedance → segment → persist`, face-connected daily patches,
-minimum size 4 grid cells and the detector's persistence rule. The 4 cells are a
+The default is `exceedance → segment`: face-connected daily patches of at least 4 grid
+cells, without a duration rule. Duration is required either of each cell
+(`event_membership → segment`, the detector's rule) or of the connected object
+(`exceedance → segment → track` with `min_duration_days`); the three keep the minimum size
+in every daily patch of the result. The 4 cells are a
 configurable choice, not a measured property: the cut depends on the resolution, not on
 the size of the domain (0.0.1 used 5% of the domain, which removed nearly all patches of
 large domains). A warning reports removal above 90%. Use an explicit MinArea appropriate
@@ -131,7 +135,11 @@ Tracking overlaps the same cells on consecutive days. Link measures are shared
 measure, source fraction, target fraction, intersection-over-union and overlap
 relative to the smaller object. The default uses the smaller-object denominator
 with inclusive `>=`; zero threshold still needs positive shared cells. Gap links
-choose a single candidate under declared overlap and tie rules. A monitoring area
+choose a single candidate under declared overlap and tie rules. `join_rule` states whether
+duration is measured after joining (`join_then_qualify`, default) or required of each run
+before joining (`qualify_then_join`, retrospective only). `fill_holes` fills valid cells that
+a single patch encloses, up to `max_cells`, without joining patches; land, missing cells and
+the grid edge keep a hole open. A monitoring area
 percentile requires a separate frozen calibration: an ObjectField built by xHW that ends
 before the window and whose areas record dated input bounds.
 
@@ -168,7 +176,9 @@ stays known. `event_qualified` marks the events that last the minimum duration o
 track step (1 day without one): the tracked catalog exports only those, and the graph
 keeps every event. When tracking and graph are both retrospective and use the track step's
 link policy, they are the tracks that keep an ID. `partition_merges` optionally returns a new
-ObjectField assigning merged cells to nearby parents; it preserves the input.
+ObjectField assigning merged cells to nearby parents; it preserves the input and the cells of
+the daily patches, but tracks are computed again: a part shorter than the minimum duration of
+the track step loses its track and leaves `processed_mask`.
 
 Metrics distinguish calendar duration, occupied days, bridged days, instantaneous
 size, footprint union, area/volume-time, path length and net displacement. Volumetric

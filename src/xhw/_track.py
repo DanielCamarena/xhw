@@ -29,6 +29,9 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+from ._errors import NotSupportedError
+from ._schema import require
+
 
 @dataclass(frozen=True)
 class Table:
@@ -101,10 +104,43 @@ def _pairs(labels, weights, table: Table, s: int, d: int, min_overlap: float,
     return ga[keep], gb[keep], value[keep], shared[keep]
 
 
+def qualify_days(join_rule: str, min_duration_days: int) -> int:
+    """`qualify_days` of `build_links` for a join rule (1: nothing to qualify)."""
+    return int(min_duration_days) if join_rule == "qualify_then_join" else 1
+
+
+def check_join_rule(join_rule: str, max_gap_days: int, mode: str) -> None:
+    """``qualify_then_join`` across gaps needs to know how long each run lasts, which on the day
+    an object reappears is still unknown; monitoring never rewrites an identity."""
+    require(join_rule != "qualify_then_join" or max_gap_days == 0 or mode == "retrospective",
+            "join_rule='qualify_then_join' with max_gap_days > 0 is not available in monitoring: "
+            "when an object reappears it is not known yet whether the new run will last the "
+            "minimum duration, and monitoring does not rewrite identities; use max_gap_days=0, "
+            "join_rule='join_then_qualify' or analysis_mode='retrospective'", NotSupportedError)
+
+
+def run_days(day: np.ndarray, src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Per object (its time index `day`), the days spanned by its connected component under the
+    links `src`, `dst`."""
+    n = day.size
+    if n == 0:
+        return np.zeros(0, dtype=np.int64)
+    graph = coo_matrix((np.ones(src.size), (src, dst)), shape=(n, n))
+    k, component = connected_components(graph, directed=False)
+    first = np.full(k, np.iinfo(np.int64).max)
+    last = np.full(k, -1, dtype=np.int64)
+    np.minimum.at(first, component, day)
+    np.maximum.at(last, component, day)
+    return (last - first + 1)[component]
+
+
 def build_links(labels: np.ndarray, weights: np.ndarray, table: Table, *, min_overlap: float,
                 max_gap_days: int, link_measure: str = "overlap_smaller",
-                dominance_measure: str = "overlap_smaller", tie_rule: str = "lowest_id") -> Links:
-    """Consecutive-day links plus, if `max_gap_days` > 0, the links across empty days."""
+                dominance_measure: str = "overlap_smaller", tie_rule: str = "lowest_id",
+                qualify_days: int = 1) -> Links:
+    """Consecutive-day links plus, if `max_gap_days` > 0, the links across empty days. With
+    `qualify_days` > 1 (``join_rule="qualify_then_join"``) a gap is bridged only between two
+    objects whose own gap-free runs last at least that many days."""
     days = labels.shape[0]
     counts = np.diff(table.base)
     src, dst, ratio, gap, shared = [], [], [], [], []
@@ -120,6 +156,8 @@ def build_links(labels: np.ndarray, weights: np.ndarray, table: Table, *, min_ov
         backward_linked = np.zeros(table.n, bool)
         forward_linked[s_all], backward_linked[d_all] = True, True
         used = np.zeros(table.n, bool)
+        whole = (run_days(table.day, s_all, d_all) >= qualify_days if qualify_days > 1
+                 else np.ones(table.n, bool))
         for d in range(2, days):
             if not counts[d] or backward_linked[table.base[d]:table.base[d + 1]].all():
                 continue
@@ -129,7 +167,8 @@ def build_links(labels: np.ndarray, weights: np.ndarray, table: Table, *, min_ov
                 if not counts[s]:
                     continue
                 ga, gb, r, sh = _pairs(labels, weights, table, s, d, min_overlap, link_measure)
-                ok = ~forward_linked[ga] & ~used[ga] & ~backward_linked[gb]
+                ok = (~forward_linked[ga] & ~used[ga] & ~backward_linked[gb]
+                      & whole[ga] & whole[gb])
                 found.append((r[ok], ga[ok], gb[ok], np.full(int(ok.sum()), k - 1), sh[ok]))
             if not found:
                 continue

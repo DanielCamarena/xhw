@@ -12,8 +12,10 @@ index grid, periodic in x when the grid is; in a volume over (z, y, x)), as marE
 patch. Days are processed in order, so the parents of a day are the parts of the previous one.
 A part may be split in pieces.
 
-It changes the objects (their number, areas and merges, and how events connect), never the
-detected mask: the processed cells are the same, and `check_against` still holds. It is not
+It changes the objects (their number, areas and merges, and how events connect), not the cells
+of the daily patches: `label` covers the same cells, and `check_against` still holds. With a
+track step the tracks are computed again on the parts, so a part that no longer lasts the
+minimum duration by itself loses its track and its cells leave `processed_mask`. It is not
 equivalent to the partition of marEx: marEx consolidates identities as it goes, so who is a
 parent can differ; no equivalence is claimed without a comparison with marEx itself.
 """

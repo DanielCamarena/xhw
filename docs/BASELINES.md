@@ -91,7 +91,7 @@ threshold(t) = reference(t) + percentile_of_residual(day_of_year)
 | Method | Implemented model and important effective defaults | Requirements and interpretation |
 |---|---|---|
 | `detrended` | Degree-1 polynomial trend; 3 annual harmonics; `min_fit_years=3` | Alternative seasonal climatology supported; asks about anomalies relative to fitted trend |
-| `shifting` | Seasonal mean over preceding complete years; `window_years=30`, `min_years=10` | Early dates can lack history; adjust reference sampling to available history |
+| `shifting` | Seasonal mean over a moving window of years: centred on each year when retrospective, only the preceding complete years when causal; `window_years=30`, `min_years=10` | Causal: a year with fewer than `min_years` earlier years has no reference; see [history before the reference period](#causal-shifting-needs-years-before-the-reference-period) |
 | `stl` | STL on a 366-position calendar grid; trend window 7,305 days, periodic seasonality, vectorized non-robust engine | Complete decomposition series; robust fitting needs `engine="statsmodels"` |
 | `state_space` | Local linear trend + 3 trigonometric harmonics; fixed relative variances; trend timescale 5,600 days | Optional statsmodels required; model variances are explicit, not freely estimated |
 | `gam` | Penalized spline trend, 1.5 trend splines/decade, 20 seasonal splines; both penalties 0.6 | Vectorized engine in core; optional `engine="pygam"`; extrapolation end effects need review |
@@ -129,9 +129,30 @@ shows how the two references behave, not a climate result.*
 
 ## Retrospective and causal fitting
 
-Retrospective fitting can use later information to explain earlier temperatures.
+They answer different questions:
+
+- **Retrospective:** was 2010 extreme compared with the climate of 1991-2020? Later years
+  are used on purpose. This is the usual choice to study past events.
+- **Causal:** what would have been detected in 2010 without knowing what came next? This is
+  the choice for monitoring, or to evaluate a warning system on past dates.
+
 For a causal result, declare `fit_mode="causal"`, `available_until`, `lag_days`,
 history and extrapolation. The reference period must end by availability.
+
+**A threshold is free of later data only on the days after `available_until`.** Days inside
+the reference period are not causal, even with `fit_mode="causal"`: the percentile of the
+residual pools the whole reference period and, with `cutoff`, the trend is also fitted once
+with all of it.
+
+| To evaluate 2010 with | Uses data after 2010? |
+|---|---|
+| Retrospective fit, reference 1991-2020 | Yes |
+| Causal fit, reference 1991-2020, available until 2020 | Yes, in the percentile |
+| Causal fit, reference and availability ending in 2009 | No |
+
+To cover several years without later data, fit one baseline per period, each ending
+before the dates it is applied to; xHW does not chain them. `max_extrapolation_days`
+limits how far after `available_until` a threshold is given (30 days by default).
 
 ```python
 causal = replace(dynamic, fit_mode="causal", available_until="2020-12-31",
@@ -146,6 +167,25 @@ scheme, `lag_days + refit_every_days <= max_extrapolation_days` is required.
 An available causal method is not evidence of accurate extrapolation. In particular,
 the recorded GAM end-effect discrepancy reaches approximately 0.43 °C in one
 validation configuration; consult that evidence before use.
+
+### Causal `shifting` needs years before the reference period
+
+Causal `shifting` compares each year with the preceding ones. If the data start in 1991,
+the years 1991-2000 have fewer than 10 earlier years: they serve as history for later years
+but give no residuals. A reference of 1991-2020 then keeps 20 years, about 220 samples per
+day of the year with an 11-day window, below `min_samples=264`. Every threshold is empty,
+no day is valid and nothing is detected; `fit_baseline` warns about it. Options, in order:
+
+1. **Give data from before the reference period**, if they exist. The reference stays
+   1991-2020 and the earlier years only provide history. With data from 1981 all 30 years
+   count; from 1982, 29 of them.
+2. Without earlier data, adjust the parameters and report it. For data and reference
+   1991-2020, `min_samples=176` (80% of the 20 usable years x 11 days) gives thresholds from
+   2001, which rest on fewer years. `min_years=5` keeps 25 years and `min_samples=264`, and
+   gives thresholds from 1996, with a shorter history in the first ones.
+3. Use another method if neither is acceptable. This is a limitation of the data and of this
+   method, not of causal fitting in general: `detrended`, for example, does not need ten
+   earlier years for each year of the reference.
 
 Availability must also constrain preprocessing. Fitting in causal mode cannot
 undo a temperature previously interpolated using observations beyond the cutoff,

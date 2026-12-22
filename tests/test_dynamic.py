@@ -865,3 +865,49 @@ def test_stats_keeps_the_values_of_the_previous_reductions():
     # against the same input array: NumPy's summation order depends on the array's shape
     np.testing.assert_array_equal(full_thr, np.percentile(full, 90.0, axis=0, method="linear"))
     np.testing.assert_array_equal(full_ref, np.nanmean(full, axis=0))
+
+
+# --- what a causal threshold uses, and what happens without enough history ---------------------
+
+SHIFTING = (("window_years", 30), ("min_years", 10))
+
+
+def causal_shifting(first_day, **overrides):
+    """Causal `shifting` over 1991-2020; the data may start before the reference period."""
+    values = dict(reference_period=("1991-01-01", "2020-12-31"), fit_mode="causal",
+                  available_until="2020-12-31", doy_window_days=11, min_samples=264)
+    times = daily_times(first_day, "2020-12-31")
+    return point(noisy(times), times), dyn("shifting", SHIFTING, **(values | overrides))
+
+
+def test_the_warning_says_that_thresholds_without_enough_samples_are_empty():
+    ds, spec = causal_shifting("1991-01-01")          # 1991-2000 have fewer than 10 earlier years
+    with pytest.warns(xhw.XHWDataQualityWarning,
+                      match=r"100\.0% of in-domain thresholds have fewer than min_samples=264 "
+                            r"samples and are empty \(NaN\)") as caught:
+        result = fit(ds, spec)
+    assert "rest on" not in str(caught[0].message)
+    assert int(result.dataset["sample_count"].max()) == 220            # 20 years x 11 days
+    assert not result.dataset["threshold"].notnull().any()
+
+
+def test_years_before_the_reference_period_give_history_to_causal_shifting():
+    ds, spec = causal_shifting("1981-01-01")
+    result = fit(ds, spec).dataset
+    assert int(result["sample_count"].max()) == 330                    # the 30 reference years
+    assert result["threshold"].sel(time=slice("1991-01-01", None)).notnull().all()
+
+
+def test_a_causal_threshold_ignores_the_future_only_after_the_reference_period():
+    def threshold_2010(end, shift):
+        ds, spec = causal_shifting("1981-01-01", reference_period=("1981-01-01", end),
+                                   available_until=end, min_samples=100)
+        later = ds["time"] >= np.datetime64("2011-01-01")
+        ds["sst"] = (ds["sst"] + shift * later).assign_attrs(ds["sst"].attrs)
+        first_30_days = slice("2010-01-01", "2010-01-30")          # default horizon
+        return fit(ds, spec).dataset["threshold"].sel(time=first_30_days).values
+
+    after = threshold_2010("2009-12-31", 0.0)
+    assert np.isfinite(after).all()
+    np.testing.assert_array_equal(after, threshold_2010("2009-12-31", 5.0))
+    assert np.abs(threshold_2010("2020-12-31", 5.0) - threshold_2010("2020-12-31", 0.0)).min() > 1

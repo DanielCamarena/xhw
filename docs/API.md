@@ -108,7 +108,7 @@ rates = xhw.in_base_rates(prepared, variable="sst", grid=grid,
 xhw.build_objects(mask: 'XMask', *, recipe: 'SpatialRecipe | None' = None, analysis_mode: 'str' = 'retrospective', calibration=None, provenance: 'Provenance | None' = None) -> 'ObjectField'
 ```
 
-Execute an ordered SpatialRecipe on the selected XMask layer restricted to valid cells. Returns ObjectField with processed_mask/added/removed, daily labels/table when segmented, and tracker IDs only with an explicit track step. Default is exceedance → segment → persist, without tracking. Eager; point support, unsupported geometry and unfrozen monitoring percentile calibration are rejected.
+Execute an ordered SpatialRecipe on the selected XMask layer restricted to valid cells. Returns ObjectField with processed_mask/added/removed, daily labels/table when segmented, and tracker IDs only with an explicit track step. Default is exceedance → segment, without a duration rule or tracking. Eager; point support, unsupported geometry and unfrozen monitoring percentile calibration are rejected.
 
 ```python
 objects = xhw.build_objects(mask, recipe=recipe, analysis_mode="retrospective")
@@ -739,10 +739,10 @@ to_json(self) -> 'str'
 ### RecipeStep
 
 ```python
-xhw.RecipeStep(*, op: "Literal['persist', 'open', 'close', 'segment', 'track']", footprint: 'Footprint | None' = None, min_area: 'MinArea | None' = None, min_duration_days: 'int | None' = None, max_gap_days: 'int | None' = None, join_rule: "Literal['qualify_then_join', 'join_then_qualify'] | None" = None, min_overlap: 'float | None' = None, link_measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction'] | None" = None, dominance_measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction', 'shared'] | None" = None, tie_rule: "Literal['lowest_id', 'largest_area'] | None" = None, branch_rule: "Literal['inherit', 'terminate_and_create'] | None" = None) -> None
+xhw.RecipeStep(*, op: "Literal['persist', 'open', 'close', 'segment', 'fill_holes', 'track']", footprint: 'Footprint | None' = None, min_area: 'MinArea | None' = None, min_duration_days: 'int | None' = None, max_gap_days: 'int | None' = None, join_rule: "Literal['qualify_then_join', 'join_then_qualify'] | None" = None, min_overlap: 'float | None' = None, link_measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction'] | None" = None, dominance_measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction', 'shared'] | None" = None, tie_rule: "Literal['lowest_id', 'largest_area'] | None" = None, branch_rule: "Literal['inherit', 'terminate_and_create'] | None" = None, max_cells: 'int | None' = None) -> None
 ```
 
-One validated recipe operation. Factories persist(), morph("open"/"close", footprint), segment(), track(). Track must directly follow segment and be last. rule(name) exposes an effective link/dominance/tie/branch default when stored value is None. Temporal persistence, morphology and tracker gap limits have separate meanings.
+One validated recipe operation. Factories persist(), morph("open"/"close", footprint), segment(), fill_holes(), track(). fill_holes must directly follow segment; track must directly follow segment or its fill_holes and be last. On a track step, join_rule is the order of duration and gap: None is join_then_qualify; qualify_then_join joins only runs that last min_duration_days by themselves and, with a gap, is rejected in monitoring. rule(name) exposes an effective link/dominance/tie/branch/join default when stored value is None. Temporal persistence, morphology and tracker gap limits have separate meanings.
 
 ```python
 tracking = xhw.RecipeStep.track(min_overlap=0.1, max_gap_days=0,
@@ -750,7 +750,7 @@ tracking = xhw.RecipeStep.track(min_overlap=0.1, max_gap_days=0,
 closing = xhw.RecipeStep.morph("close", xhw.Footprint.connected(1))
 ```
 
-Public fields: `op`, `footprint`, `min_area`, `min_duration_days`, `max_gap_days`, `join_rule`, `min_overlap`, `link_measure`, `dominance_measure`, `tie_rule`, `branch_rule`.
+Public fields: `op`, `footprint`, `min_area`, `min_duration_days`, `max_gap_days`, `join_rule`, `min_overlap`, `link_measure`, `dominance_measure`, `tie_rule`, `branch_rule`, `max_cells`.
 
 Inspection properties: `short_id`, `spec_id`.
 
@@ -760,12 +760,13 @@ Public methods (inherited serialization methods included):
 from_dict(data: 'dict[str, Any]')
 from_json(text: 'str')
 morph(op: 'str', footprint: 'Footprint') -> 'RecipeStep'
+fill_holes(*, max_cells: 'int') -> 'RecipeStep'
 persist(*, min_duration_days: 'int | None' = None, max_gap_days: 'int | None' = None, join_rule: 'str | None' = None) -> 'RecipeStep'
 rule(self, name: 'str') -> 'str'
 segment(*, footprint: 'Footprint | None' = None, min_area: 'MinArea | None' = None) -> 'RecipeStep'
 to_dict(self) -> 'dict[str, Any]'
 to_json(self) -> 'str'
-track(*, min_overlap: 'float' = 0.0, max_gap_days: 'int' = 0, min_duration_days: 'int' = 1, link_measure: 'str | None' = None, dominance_measure: 'str | None' = None, tie_rule: 'str | None' = None, branch_rule: 'str | None' = None) -> 'RecipeStep'
+track(*, min_overlap: 'float' = 0.0, max_gap_days: 'int' = 0, min_duration_days: 'int' = 1, link_measure: 'str | None' = None, dominance_measure: 'str | None' = None, tie_rule: 'str | None' = None, branch_rule: 'str | None' = None, join_rule: 'str | None' = None) -> 'RecipeStep'
 ```
 
 ### SpatialRecipe
@@ -774,7 +775,7 @@ track(*, min_overlap: 'float' = 0.0, max_gap_days: 'int' = 0, min_duration_days:
 xhw.SpatialRecipe(*, input_layer: "Literal['exceedance', 'event_membership']", steps: 'tuple[RecipeStep, ...]') -> None
 ```
 
-Chosen original layer plus ordered steps. default() is exceedance → segment → persist, without tracking. has_segment/has_track are inspection properties. Identity includes ordering because operations do not commute.
+Chosen original layer plus ordered steps. default() is exceedance → segment, without a duration rule or tracking. has_segment/has_track are inspection properties. Identity includes ordering because operations do not commute.
 
 ```python
 recipe = xhw.SpatialRecipe(input_layer="event_membership", steps=(
@@ -799,17 +800,17 @@ to_json(self) -> 'str'
 ### LinkPolicy
 
 ```python
-xhw.LinkPolicy(*, measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction']" = 'overlap_smaller', threshold: 'float' = 0.0, max_gap_days: 'int' = 0, dominance_measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction', 'shared']" = 'overlap_smaller', tie_rule: "Literal['lowest_id', 'largest_area']" = 'lowest_id') -> None
+xhw.LinkPolicy(*, measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction']" = 'overlap_smaller', threshold: 'float' = 0.0, max_gap_days: 'int' = 0, dominance_measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction', 'shared']" = 'overlap_smaller', tie_rule: "Literal['lowest_id', 'largest_area']" = 'lowest_id', join_rule: "Literal['join_then_qualify', 'qualify_then_join']" = 'join_then_qualify', min_duration_days: 'int' = 1) -> None
 ```
 
-Genealogy overlap denominator, threshold, permitted empty object days, dominance and tie rules. Inclusive >= requires positive shared measure even at zero threshold. from_track() makes an explicit policy from the recipe step; changing policy can change graph components.
+Genealogy overlap denominator, threshold, permitted empty object days, dominance and tie rules, and the order of duration and gap (join_rule; min_duration_days only with qualify_then_join, which with a gap is rejected in monitoring). Inclusive >= requires positive shared measure even at zero threshold. from_track() makes an explicit policy from the recipe step; changing policy can change graph components.
 
 ```python
 policy = xhw.LinkPolicy.from_track(recipe.steps[-1])
 assert policy.measure == "overlap_smaller"
 ```
 
-Public fields: `measure`, `threshold`, `max_gap_days`, `dominance_measure`, `tie_rule`.
+Public fields: `measure`, `threshold`, `max_gap_days`, `dominance_measure`, `tie_rule`, `join_rule`, `min_duration_days`.
 
 Inspection properties: `short_id`, `spec_id`.
 

@@ -187,7 +187,7 @@ spatial heatwaves. That is what the object and genealogy stages do.
 ### 4. Objects, tracking and genealogy
 
 The default recipe (`SpatialRecipe.default()`) segments exceedances into face-connected
-patches of at least 4 grid cells, then applies persistence. It does **not** track.
+patches of at least 4 grid cells, day by day. It requires no duration and does **not** track.
 Tracking is an explicit last step. In this example it links patches on consecutive days
 (`max_gap_days=0`) when they share at least 10% of the area of the smaller patch
 (`min_overlap=0.1`):

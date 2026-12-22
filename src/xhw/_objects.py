@@ -380,6 +380,9 @@ class ObjectField:
                 require(ds[name].dims == dims and ds[name].dtype == np.int32,
                         f"{name!r} must be int32 with dims {dims}")
         require(not self.has_track or self.has_label, "track_id needs label")
+        if self.recipe is not None and self.recipe.has_track:
+            step = self.recipe.steps[-1]
+            _track.check_join_rule(step.rule("join_rule"), step.max_gap_days, self.analysis_mode)
         if self.has_label:
             for name in _OBJECT_VARS + _SUPPORT_OBJECT_VARS[g.support]:
                 require(name in ds.data_vars and ds[name].dims == (OBJECT_DIM,),
@@ -433,7 +436,8 @@ class ObjectField:
              + label[label > 0] - 1), minlength=number.size)
         check(cells == ds["object_cells"].values, "object_cells != cells of the label field")
         check(np.asarray(ds["object_area"].values) > 0, "non-positive object areas")
-        if self.recipe is not None and self.recipe.steps[-1].op in ("segment", "track"):
+        if self.recipe is not None and self.recipe.steps[-1].op in (
+                "segment", "fill_holes", "track"):
             if not self.has_track:
                 check((label > 0) == v["processed_mask"], "processed_mask != patches")
 
@@ -526,6 +530,20 @@ def _delay(recipe: SpatialRecipe, mask: XMask) -> int:
     return int(total)
 
 
+def _check_steps(recipe: SpatialRecipe, g, mode: str) -> None:
+    """What the grid and the mode allow in a recipe."""
+    segment = None
+    for step in recipe.steps:
+        if step.op == "segment":
+            segment = step.footprint
+        elif step.op == "fill_holes":
+            require(g.support == "surface" and segment.kind == "connectivity",
+                    "fill_holes works on surfaces, after a segment step with a connectivity "
+                    "footprint (4 or 8 neighbours)", NotSupportedError)
+        elif step.op == "track":
+            _track.check_join_rule(step.rule("join_rule"), step.max_gap_days, mode)
+
+
 def build_objects(mask: XMask, *, recipe: SpatialRecipe | None = None,
                   analysis_mode: str = "retrospective", calibration=None,
                   provenance: Provenance | None = None) -> ObjectField:
@@ -550,6 +568,7 @@ def build_objects(mask: XMask, *, recipe: SpatialRecipe | None = None,
     g, md = mask.grid, mask.dataset
     require(g.time_axes == "single", "objects of forecast masks are not supported yet",
             NotSupportedError)
+    _check_steps(recipe, g, analysis_mode)
     lat, lon = _morph.axes(md, g)
     periodic, volume, line = g.periodic_x, _morph.is_volume(g), _morph.is_line(g)
     order = (g.time_dim, *g.spatial_dims)
@@ -629,6 +648,10 @@ def build_objects(mask: XMask, *, recipe: SpatialRecipe | None = None,
                 labels = _apply_cut(labels, table, keep)
             field = (labels > 0).reshape(field.shape)
             last_segment = step
+        elif step.op == "fill_holes":
+            labels = _morph.fill_holes(labels, valid, last_segment.footprint.connectivity,
+                                       step.max_cells, periodic)
+            field = labels > 0
     if labels is None and recipe.has_segment:
         # a step after the last segment changed the field: its patches are the components of
         # the final field under that segment's neighbourhood (the area cut was already applied)
@@ -757,7 +780,8 @@ def _assemble(mask, recipe, mode, provenance, source, field, labels, weights, un
             links = _track.build_links(
                 labels, weights, table, min_overlap=step.min_overlap,
                 max_gap_days=step.max_gap_days, link_measure=step.rule("link_measure"),
-                dominance_measure=step.rule("dominance_measure"), tie_rule=step.rule("tie_rule"))
+                dominance_measure=step.rule("dominance_measure"), tie_rule=step.rule("tie_rule"),
+                qualify_days=_track.qualify_days(step.rule("join_rule"), step.min_duration_days))
             if mode == "monitoring":
                 obj_track, parent_all, merged_all = _track.monitoring_tracks(
                     table, links, dominance_measure=step.rule("dominance_measure"),

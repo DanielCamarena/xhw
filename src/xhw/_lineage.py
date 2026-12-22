@@ -42,7 +42,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
-from typing import Literal
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 import xarray as xr
@@ -129,6 +129,9 @@ class LinkPolicy(SpecBase):
     object tracking: one candidate per reappearing patch). ``dominance_measure`` and
     ``tie_rule``: the dominance annotation and the bridged candidate (as in the object
     tracking track step). `from_track` builds the policy of an object tracking track step.
+    ``join_rule`` and ``min_duration_days``: with ``qualify_then_join`` a gap is bridged only
+    between runs that last ``min_duration_days`` by themselves (retrospective only); with
+    ``join_then_qualify`` (default) every run may be bridged.
     """
 
     measure: Literal["overlap_smaller", "iou", "source_fraction",
@@ -138,6 +141,11 @@ class LinkPolicy(SpecBase):
     dominance_measure: Literal["overlap_smaller", "iou", "source_fraction", "target_fraction",
                                "shared"] = "overlap_smaller"
     tie_rule: Literal["lowest_id", "largest_area"] = "lowest_id"
+    join_rule: Literal["join_then_qualify", "qualify_then_join"] = "join_then_qualify"
+    min_duration_days: int = 1
+
+    _minor_added: ClassVar[dict[str, Any]] = {"join_rule": "join_then_qualify",
+                                              "min_duration_days": 1}
 
     def __post_init__(self) -> None:
         check_choice("measure", self.measure, LINK_MEASURES)
@@ -147,6 +155,12 @@ class LinkPolicy(SpecBase):
                 "threshold must be in [0, 1] (the measures are fractions)")
         require(is_int(self.max_gap_days) and self.max_gap_days >= 0,
                 "max_gap_days must be an integer >= 0")
+        check_choice("join_rule", self.join_rule, ("join_then_qualify", "qualify_then_join"))
+        require(is_int(self.min_duration_days) and self.min_duration_days >= 1,
+                "min_duration_days must be an integer >= 1")
+        require(self.min_duration_days == 1 or self.join_rule == "qualify_then_join",
+                "min_duration_days is only used with join_rule='qualify_then_join' (otherwise the "
+                "minimum duration is the one of the track step of the objects)")
 
     @classmethod
     def from_track(cls, step) -> LinkPolicy:
@@ -155,7 +169,9 @@ class LinkPolicy(SpecBase):
         return cls(measure=step.rule("link_measure"), threshold=float(step.min_overlap),
                    max_gap_days=int(step.max_gap_days),
                    dominance_measure=step.rule("dominance_measure"),
-                   tie_rule=step.rule("tie_rule"))
+                   tie_rule=step.rule("tie_rule"), join_rule=step.rule("join_rule"),
+                   min_duration_days=_track.qualify_days(step.rule("join_rule"),
+                                                         step.min_duration_days))
 
 
 # --- inputs ----------------------------------------------------------------------------------
@@ -202,7 +218,8 @@ def _edges(labels, weights, table, policy: LinkPolicy):
     links = _track.build_links(labels, weights, table, min_overlap=policy.threshold,
                                max_gap_days=policy.max_gap_days, link_measure=policy.measure,
                                dominance_measure=policy.dominance_measure,
-                               tie_rule=policy.tie_rule)
+                               tie_rule=policy.tie_rule,
+                               qualify_days=policy.min_duration_days)
     bridge = links.gap > 0
     n_cons = sum(x.size for x in src)
     src = np.concatenate(src + [links.src[bridge]]).astype(np.int64)
@@ -691,6 +708,8 @@ class LineageGraph:
         check_choice("analysis_mode", self.analysis_mode, ("retrospective", "monitoring"))
         check_choice("merge_rule", self.merge_rule, MERGE_RULES)
         require(isinstance(self.policy, LinkPolicy), "policy must be a LinkPolicy")
+        _track.check_join_rule(self.policy.join_rule, self.policy.max_gap_days,
+                               self.analysis_mode)
         for names, dim in ((_TRANSITION_VARS, TRANSITION_DIM), (_NODE_VARS, OBJECT_DIM),
                            (_BRANCH_VARS, BRANCH_DIM), (_LINK_VARS, BRANCH_LINK_DIM),
                            (_EVENT_VARS, EVENT_DIM)):
@@ -757,6 +776,13 @@ class LineageGraph:
         check(linked[cons] == (v[self.policy.measure][cons] >= self.policy.threshold),
               "linked != the policy on consecutive days")
         check(v["gap_days"] <= self.policy.max_gap_days, "bridge longer than max_gap_days")
+        if self.policy.min_duration_days > 1 and not cons.all():
+            number = ((v["object_time"] - v["object_time"].min())
+                      // np.timedelta64(1, "D")).astype(np.int64)
+            whole = (_track.run_days(number, src[linked & cons], dst[linked & cons])
+                     >= self.policy.min_duration_days)
+            check(whole[src[~cons]] & whole[dst[~cons]],
+                  "a bridge joins a run shorter than the minimum duration")
         in_deg = np.bincount(dst[linked], minlength=n)
         out_deg = np.bincount(src[linked], minlength=n)
         check(v["in_degree"] == in_deg, "in_degree != linked edges into the node")
@@ -1116,6 +1142,7 @@ def build_lineage(objects: ObjectField, *, policy: LinkPolicy | None = None,
     require(mode == "retrospective" or objects.analysis_mode == "monitoring",
             "a monitoring lineage needs objects built in monitoring mode")
     check_choice("merge_rule", merge_rule, MERGE_RULES)
+    _track.check_join_rule(policy.join_rule, policy.max_gap_days, mode)
     g, ods = objects.grid, objects.dataset
     labels, weights, unit, table = field_arrays(objects)
     n, T = table.n, labels.shape[0]

@@ -7,10 +7,11 @@ A recipe is an ordered list of steps over a boolean field (time, y, x) that star
 ``exceedance`` or ``event_membership`` of an XMask. The order is part of the Spec because the
 filters do not commute (declared numerical rules). Steps: ``persist`` (per-cell persistence,
 the T of Hobday applied to the working field), ``open``/``close`` (binary morphology),
-``segment`` (connected patches of each day with a minimum area) and ``track`` (links patches
-of consecutive days by overlap). The default recipe is ``exceedance -> segment -> persist``
-with 4-neighbour connectivity, a minimum area of 5 % of the domain and the persistence of the
-mask's definition.
+``segment`` (connected patches of each day with a minimum area) and ``track`` (links patches of
+consecutive days by overlap). ``fill_holes`` fills the small holes enclosed by one patch, after
+a ``segment``. The default recipe is ``exceedance -> segment`` with 4-neighbour connectivity
+and a minimum area of 4 grid cells (``MinArea.default()``): the connected warm patches of each
+day, without a duration rule.
 """
 
 from __future__ import annotations
@@ -28,8 +29,10 @@ from ._schema import (
 from ._specs import _spec
 
 _LAYERS = ("exceedance", "event_membership")
-_OPS = ("persist", "open", "close", "segment", "track")
+_OPS = ("persist", "open", "close", "segment", "fill_holes", "track")
 _JOIN_RULES = ("qualify_then_join", "join_then_qualify")
+#: order of duration and gap of a track step when it does not state one
+_TRACK_JOIN_RULE = "join_then_qualify"
 _AREA_KINDS = ("none", "percentile", "domain_fraction", "absolute_km", "absolute_km2",
                "absolute_km3", "cells")
 #: overlap measures of a link; the first one is the default
@@ -187,11 +190,18 @@ class RecipeStep(SpecBase):
       value of the mask's DefinitionSpec.
     - ``open`` / ``close``: ``footprint``.
     - ``segment``: ``footprint`` (connectivity of the patches) and ``min_area``.
+    - ``fill_holes``: ``max_cells``, the largest hole filled. A hole is a group of valid cells
+      outside the patches that one single patch encloses: a group that reaches land, a missing
+      value or the edge of the grid is not a hole, and one that touches two patches is left as
+      it is. It never joins patches, moves an outer edge or removes a cell.
     - ``track``: ``min_overlap`` (threshold of ``link_measure``, 0 = any shared cell),
       ``max_gap_days`` (days an object may disappear and reappear as the same object) and
-      ``min_duration_days`` (of the tracked object). Four optional rules are available
-      (declared numerical rules); ``None`` is the object tracking behaviour, and passing that
-      value explicitly is stored as ``None`` so the recipe keeps its identifier:
+      ``min_duration_days`` (of the tracked object). ``join_rule`` is the order of the duration
+      and the gap: ``join_then_qualify`` (None) links across the gaps and then measures the
+      duration; ``qualify_then_join`` is Hobday's order, only the runs of the object that last
+      the minimum duration by themselves are joined (retrospective only). Four optional rules
+      are available (declared numerical rules); ``None`` is the object tracking behaviour, and
+      passing that value explicitly is stored as ``None`` so the recipe keeps its identifier:
 
     - ``link_measure``: what ``min_overlap`` thresholds. ``overlap_smaller`` (shared / area of
       the smaller object; None), ``iou`` (shared / union), ``source_fraction`` (shared / area
@@ -209,9 +219,10 @@ class RecipeStep(SpecBase):
     """
 
     _nested: ClassVar[dict[str, type]] = {"footprint": Footprint, "min_area": MinArea}
-    _minor_added: ClassVar[dict[str, Any]] = {name: None for name in _TRACK_RULES}
+    _minor_added: ClassVar[dict[str, Any]] = {name: None for name in
+                                              (*_TRACK_RULES, "max_cells")}
 
-    op: Literal["persist", "open", "close", "segment", "track"]
+    op: Literal["persist", "open", "close", "segment", "fill_holes", "track"]
     footprint: Footprint | None = None
     min_area: MinArea | None = None
     min_duration_days: int | None = None
@@ -224,17 +235,20 @@ class RecipeStep(SpecBase):
                                "shared"] | None = None
     tie_rule: Literal["lowest_id", "largest_area"] | None = None
     branch_rule: Literal["inherit", "terminate_and_create"] | None = None
+    max_cells: int | None = None
 
     _USED: ClassVar[dict[str, tuple[str, ...]]] = {
         "persist": ("min_duration_days", "max_gap_days", "join_rule"),
         "open": ("footprint",),
         "close": ("footprint",),
         "segment": ("footprint", "min_area"),
-        "track": ("min_overlap", "max_gap_days", "min_duration_days", *_TRACK_RULES),
+        "fill_holes": ("max_cells",),
+        "track": ("min_overlap", "max_gap_days", "min_duration_days", "join_rule",
+                  *_TRACK_RULES),
     }
     _REQUIRED: ClassVar[dict[str, tuple[str, ...]]] = {
         "persist": (), "open": ("footprint",), "close": ("footprint",),
-        "segment": ("footprint", "min_area"),
+        "segment": ("footprint", "min_area"), "fill_holes": ("max_cells",),
         "track": ("min_overlap", "max_gap_days", "min_duration_days"),
     }
 
@@ -248,7 +262,7 @@ class RecipeStep(SpecBase):
                 if value == values[0]:
                     object.__setattr__(self, name, None)
         fields = ("footprint", "min_area", "min_duration_days", "max_gap_days", "join_rule",
-                  "min_overlap", *_TRACK_RULES)
+                  "min_overlap", *_TRACK_RULES, "max_cells")
         for name in fields:
             value = getattr(self, name)
             if name not in self._USED[self.op]:
@@ -267,9 +281,14 @@ class RecipeStep(SpecBase):
                     "max_gap_days must be an integer >= 0")
         if self.join_rule is not None:
             check_choice("join_rule", self.join_rule, _JOIN_RULES)
+            if self.op == "track" and self.join_rule == _TRACK_JOIN_RULE:
+                object.__setattr__(self, "join_rule", None)      # the default, stored as None
         if self.min_overlap is not None:
             require(is_number(self.min_overlap) and 0.0 <= self.min_overlap <= 1.0,
                     "min_overlap must be in [0, 1]")
+        if self.max_cells is not None:
+            require(is_int(self.max_cells) and self.max_cells >= 1,
+                    "max_cells must be an integer >= 1")
 
     # -- constructors (the Spec itself stays explicit) -----------------------------------
 
@@ -291,19 +310,26 @@ class RecipeStep(SpecBase):
                    min_area=min_area or MinArea.default())
 
     @classmethod
+    def fill_holes(cls, *, max_cells: int) -> RecipeStep:
+        return cls(op="fill_holes", max_cells=max_cells)
+
+    @classmethod
     def track(cls, *, min_overlap: float = 0.0, max_gap_days: int = 0,
               min_duration_days: int = 1, link_measure: str | None = None,
               dominance_measure: str | None = None, tie_rule: str | None = None,
-              branch_rule: str | None = None) -> RecipeStep:
+              branch_rule: str | None = None, join_rule: str | None = None) -> RecipeStep:
         return cls(op="track", min_overlap=min_overlap, max_gap_days=max_gap_days,
                    min_duration_days=min_duration_days, link_measure=link_measure,
                    dominance_measure=dominance_measure, tie_rule=tie_rule,
-                   branch_rule=branch_rule)
+                   branch_rule=branch_rule, join_rule=join_rule)
 
     def rule(self, name: str) -> str:
-        """Effective value of a track rule (``link_measure``, ``dominance_measure``, ``tie_rule``
-        or ``branch_rule``): the stored value or the object tracking default.
+        """Effective value of a track rule (``link_measure``, ``dominance_measure``, ``tie_rule``,
+        ``branch_rule`` or, on a track step, ``join_rule``): the stored value or the object
+        tracking default.
         """
+        if name == "join_rule" and self.op == "track":
+            return self.join_rule or _TRACK_JOIN_RULE
         require(name in _TRACK_RULES, f"unknown track rule {name!r}")
         value = getattr(self, name)
         return _TRACK_RULES[name][0] if value is None else value
@@ -325,23 +351,27 @@ class SpatialRecipe(SpecBase):
         require(all(isinstance(s, RecipeStep) for s in self.steps), "steps must be RecipeStep")
         ops = [s.op for s in self.steps]
         require(ops.count("track") <= 1, "a recipe can hold at most one track step")
+        for before, op in zip((None, *ops), ops):
+            require(op != "fill_holes" or before == "segment",
+                    "a fill_holes step must directly follow a segment step")
         if "track" in ops:
             require(ops[-1] == "track", "the track step must be the last step")
-            require(len(ops) >= 2 and ops[-2] == "segment",
-                    "the track step must directly follow a segment step")
+            require(len(ops) >= 2 and ops[-2] in ("segment", "fill_holes"),
+                    "the track step must directly follow a segment step (or its fill_holes)")
         if not any(op in ("segment", "persist", "open", "close") for op in ops):
             raise ValidationError("a recipe needs a segment, persist, open or close step")
 
     @classmethod
     def default(cls) -> SpatialRecipe:
-        """``exceedance -> segment -> persist``: Hobday's idea (a spatial patch, then
-        persistence) carried to space-time. Segment: 4 neighbours, minimum area 5 % of the
-        domain (the ocean for an MHW or MCS grid, the land for an AHW grid: the grid's
-        ``domain_mask``). Persist: the minimum duration and gap of the mask's DefinitionSpec,
-        applied per cell to the cells that survive the area filter.
+        """``exceedance -> segment``: the connected patches of each day above the threshold,
+        4 neighbours, minimum area 4 grid cells (``MinArea.default()``;
+        ``MinArea(kind="domain_fraction", ...)`` gives a share of the domain instead). It has no
+        duration rule, so a patch may last one day. For persistence, use
+        ``input_layer="event_membership"`` (cells that already belong to an event) or add
+        ``RecipeStep.track(min_duration_days=...)`` (duration of the connected object).
+        Up to xHW 0.1 the default was ``exceedance -> segment -> persist``.
         """
-        return cls(input_layer="exceedance",
-                   steps=(RecipeStep.segment(), RecipeStep.persist()))
+        return cls(input_layer="exceedance", steps=(RecipeStep.segment(),))
 
     @property
     def has_segment(self) -> bool:
