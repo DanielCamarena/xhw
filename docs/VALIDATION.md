@@ -36,6 +36,10 @@ Use [Reproducibility](REPRODUCIBILITY.md) for examples, environments and packagi
   state unchanged with a causal or fixed baseline, and every path that would read later
   data (retrospective baselines, late interpolation, cut masks, undated calibrations) is
   rejected. Seasons selected by intersection on a hand case with a year-crossing event.
+- Objects and genealogy in memory and in temporary files, with blocks of 1 and 3 days, on hand
+  cases and random fields: the same result, bit by bit. No other array of the size of the maps,
+  the limits just below and just above, and files that go away after an error or when the
+  program is stopped.
 - Public API, dataclass fields, entity-schema versions and registered Spec identifiers.
 
 ## Independent numerical comparisons

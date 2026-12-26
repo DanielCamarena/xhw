@@ -37,9 +37,9 @@ from segmented objects without tracker IDs. It uses a declared overlap policy.
 | Baseline | Reference observations → estimator/decomposition → BaselineResult | Reference period, estimator, leap rule, sample minimum, method and fit availability | Exact percentiles need complete time chunks; dynamic methods add dense time arrays |
 | Detection | Temperature + compatible baseline → exceedance and persistence → XMask | Tail, comparator, minimum duration, temporal gaps, join order, missing policy | Per temporal series; masks and diagnostics consume memory |
 | Temporal catalog | XMask → enumerate cell runs → EventCatalog | Analysis mode, boundary context and censoring | Materializes event rows |
-| Spatial recipe | XMask layer → ordered geometry operations → ObjectField | Input layer, connectivity, area filter, operation order | Eager spatial fields and object tables |
-| Tracking | Daily patches → overlap links → track IDs/table | Denominator, inclusive threshold, object gaps, track duration, mode | Eager; cost grows with days, patches and candidate links |
-| Genealogy | ObjectField → transitions and groups → LineageGraph | LinkPolicy, analysis mode, merge rule; intensity field and weighting | Eager graph; maps materialize on demand |
+| Spatial recipe | XMask layer → ordered geometry operations → ObjectField | Input layer, connectivity, area filter, operation order | Mask evaluated once, days in blocks; the maps of the result take [memory or temporary files](OBJECTS.md#large-domains-memory-or-temporary-files) |
+| Tracking | Daily patches → overlap links → track IDs/table | Denominator, inclusive threshold, object gaps, track duration, mode | In the same pass; cost grows with days, patches and candidate links |
+| Genealogy | ObjectField → transitions and groups → LineageGraph | LinkPolicy, analysis mode, merge rule; intensity field and weighting | Reads the maps by blocks of days; the graph is tables; `graph.maps` materializes on demand |
 | Analysis/plots | Products → summaries/maps/series → tables and graphics | Denominators, physical weights, intensity convention, censoring | Reduce before plotting; no native xHW plotting API |
 
 ## Quality before detection

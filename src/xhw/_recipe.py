@@ -45,6 +45,17 @@ _TRACK_RULES = {"link_measure": LINK_MEASURES, "dominance_measure": DOMINANCE_ME
                 "tie_rule": TIE_RULES, "branch_rule": BRANCH_RULES}
 
 
+def check_shift_km(value, max_gap_days: int) -> float:
+    """`max_shift_km` as a float: 0 to 10000 (a quarter of the Earth's circumference, up to where
+    the nearest cells are found exactly) and not combined with object gaps."""
+    require(is_number(value) and 0 <= value <= 10_000,
+            "max_shift_km must be a number from 0 (off) to 10000")
+    require(value == 0 or max_gap_days == 0,
+            "max_shift_km > 0 needs max_gap_days=0: a link by distance across days without the "
+            "object is not defined")
+    return float(value)
+
+
 @_spec
 class Footprint(SpecBase):
     """Neighbourhood of a cell on the index grid (x on a line; y and x on a surface; z, y and x
@@ -216,11 +227,19 @@ class RecipeStep(SpecBase):
     - ``branch_rule``: ``inherit`` (None: the dominant child or parent keeps the identity) or
       ``terminate_and_create`` (no child inherits on a split and a merge opens a new identity;
       a 1 -> 1 continuation keeps it). Monitoring only.
+
+    ``max_shift_km`` (track, surfaces, with ``max_gap_days=0``; None, stored also for 0, is
+    off): an object with no link to the next day is linked to one with no link to the previous
+    day if their nearest cell centres are at most this many kilometres apart, one to one, the
+    nearest first. It is a speed (km per day) to justify for the phenomenon, and it shows
+    nearness, not displacement. With ``join_then_qualify`` short pieces can add up to a track;
+    ``qualify_then_join`` links only runs that last the minimum duration by themselves
+    (retrospective only).
     """
 
     _nested: ClassVar[dict[str, type]] = {"footprint": Footprint, "min_area": MinArea}
     _minor_added: ClassVar[dict[str, Any]] = {name: None for name in
-                                              (*_TRACK_RULES, "max_cells")}
+                                              (*_TRACK_RULES, "max_cells", "max_shift_km")}
 
     op: Literal["persist", "open", "close", "segment", "fill_holes", "track"]
     footprint: Footprint | None = None
@@ -236,6 +255,7 @@ class RecipeStep(SpecBase):
     tie_rule: Literal["lowest_id", "largest_area"] | None = None
     branch_rule: Literal["inherit", "terminate_and_create"] | None = None
     max_cells: int | None = None
+    max_shift_km: float | None = None
 
     _USED: ClassVar[dict[str, tuple[str, ...]]] = {
         "persist": ("min_duration_days", "max_gap_days", "join_rule"),
@@ -244,7 +264,7 @@ class RecipeStep(SpecBase):
         "segment": ("footprint", "min_area"),
         "fill_holes": ("max_cells",),
         "track": ("min_overlap", "max_gap_days", "min_duration_days", "join_rule",
-                  *_TRACK_RULES),
+                  *_TRACK_RULES, "max_shift_km"),
     }
     _REQUIRED: ClassVar[dict[str, tuple[str, ...]]] = {
         "persist": (), "open": ("footprint",), "close": ("footprint",),
@@ -262,7 +282,7 @@ class RecipeStep(SpecBase):
                 if value == values[0]:
                     object.__setattr__(self, name, None)
         fields = ("footprint", "min_area", "min_duration_days", "max_gap_days", "join_rule",
-                  "min_overlap", *_TRACK_RULES, "max_cells")
+                  "min_overlap", *_TRACK_RULES, "max_cells", "max_shift_km")
         for name in fields:
             value = getattr(self, name)
             if name not in self._USED[self.op]:
@@ -289,6 +309,9 @@ class RecipeStep(SpecBase):
         if self.max_cells is not None:
             require(is_int(self.max_cells) and self.max_cells >= 1,
                     "max_cells must be an integer >= 1")
+        if self.max_shift_km is not None:
+            km = check_shift_km(self.max_shift_km, self.max_gap_days)
+            object.__setattr__(self, "max_shift_km", km or None)     # 0 is off, stored as None
 
     # -- constructors (the Spec itself stays explicit) -----------------------------------
 
@@ -317,11 +340,12 @@ class RecipeStep(SpecBase):
     def track(cls, *, min_overlap: float = 0.0, max_gap_days: int = 0,
               min_duration_days: int = 1, link_measure: str | None = None,
               dominance_measure: str | None = None, tie_rule: str | None = None,
-              branch_rule: str | None = None, join_rule: str | None = None) -> RecipeStep:
+              branch_rule: str | None = None, join_rule: str | None = None,
+              max_shift_km: float = 0.0) -> RecipeStep:
         return cls(op="track", min_overlap=min_overlap, max_gap_days=max_gap_days,
                    min_duration_days=min_duration_days, link_measure=link_measure,
                    dominance_measure=dominance_measure, tie_rule=tie_rule,
-                   branch_rule=branch_rule, join_rule=join_rule)
+                   branch_rule=branch_rule, join_rule=join_rule, max_shift_km=max_shift_km)
 
     def rule(self, name: str) -> str:
         """Effective value of a track rule (``link_measure``, ``dominance_measure``, ``tie_rule``,

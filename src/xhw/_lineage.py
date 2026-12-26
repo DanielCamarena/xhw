@@ -42,17 +42,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
+from os import PathLike
 from typing import Any, ClassVar, Literal
 
 import numpy as np
 import xarray as xr
 
 from . import _lineage_metrics as lm
-from . import _track
+from . import _morph, _track
 from ._errors import InvariantError, SchemaError
+from ._maps import Days, Store, blocks, in_memory, load, open_store, reads_by_days
 from ._mask import check_entity, check_stored_id, load_attr_json, read_only, strip_xhw_attrs
-from ._objects import OBJECT_DIM, ObjectField, build_geometry, cell_weights, flat, make_table
-from ._recipe import DOMINANCE_MEASURES, LINK_MEASURES, TIE_RULES
+from ._objects import OBJECT_DIM, ObjectField, TableParts, build_geometry, cell_weights
+from ._recipe import DOMINANCE_MEASURES, LINK_MEASURES, TIE_RULES, check_shift_km
 from ._schema import (
     CONVENTIONS,
     SCHEMA_VERSIONS,
@@ -101,6 +103,8 @@ _BRANCH_OPEN_VARS = ("branch_open_days_left", "branch_open_days_right")
 _QUALIFIED_VARS = (*_BRANCH_OPEN_VARS, "event_qualified")
 #: the variables that schema 0.2 adds; they go together
 _V02_VARS = (*_OPEN_VARS, *_QUALIFIED_VARS)
+#: schema 0.3: only when the policy links by distance (``max_shift_km`` > 0); they go together
+_SHIFT_VARS = {"shift_km": TRANSITION_DIM, "event_n_shifted_links": EVENT_DIM}
 _BRANCH_OPEN_LONG_NAMES = {
     "branch_open_days_left": "days before the first day of a branch without a parent up to the "
                              "earliest day without data in its first-day cells",
@@ -143,9 +147,10 @@ class LinkPolicy(SpecBase):
     tie_rule: Literal["lowest_id", "largest_area"] = "lowest_id"
     join_rule: Literal["join_then_qualify", "qualify_then_join"] = "join_then_qualify"
     min_duration_days: int = 1
+    max_shift_km: float = 0.0
 
     _minor_added: ClassVar[dict[str, Any]] = {"join_rule": "join_then_qualify",
-                                              "min_duration_days": 1}
+                                              "min_duration_days": 1, "max_shift_km": 0.0}
 
     def __post_init__(self) -> None:
         check_choice("measure", self.measure, LINK_MEASURES)
@@ -158,6 +163,8 @@ class LinkPolicy(SpecBase):
         check_choice("join_rule", self.join_rule, ("join_then_qualify", "qualify_then_join"))
         require(is_int(self.min_duration_days) and self.min_duration_days >= 1,
                 "min_duration_days must be an integer >= 1")
+        object.__setattr__(self, "max_shift_km",
+                           check_shift_km(self.max_shift_km, self.max_gap_days))
         require(self.min_duration_days == 1 or self.join_rule == "qualify_then_join",
                 "min_duration_days is only used with join_rule='qualify_then_join' (otherwise the "
                 "minimum duration is the one of the track step of the objects)")
@@ -171,24 +178,27 @@ class LinkPolicy(SpecBase):
                    dominance_measure=step.rule("dominance_measure"),
                    tie_rule=step.rule("tie_rule"), join_rule=step.rule("join_rule"),
                    min_duration_days=_track.qualify_days(step.rule("join_rule"),
-                                                         step.min_duration_days))
+                                                         step.min_duration_days),
+                   max_shift_km=step.max_shift_km or 0.0)
 
 
 # --- inputs ----------------------------------------------------------------------------------
 
 
-def field_arrays(objects: ObjectField):
+def field_arrays(objects: ObjectField, label: np.ndarray | None = None):
     """``(labels, weights, unit, table)`` of an ObjectField: the flat view (time, z*y, x) of
-    object tracking (a line is one row) and its object table.
-    """
+    object tracking (a line is one row) and its object table. `label` holds the values of its
+    label map; by default they are read, to memory if they are lazy."""
     g, ds = objects.grid, objects.dataset
-    labels = np.asarray(ds["label"].transpose(g.time_dim, *g.spatial_dims).values)
-    if g.support == "line":
-        labels = labels[:, None, :]
-    labels = flat(labels)
     weights, unit = cell_weights(ds, g)
     weights = weights.reshape(-1, weights.shape[-1])
-    table = make_table(labels, weights, None, None)[0]
+    if label is None:
+        label, = load([ds["label"].variable], Store())
+    labels = label.reshape(-1, *weights.shape)
+    parts = TableParts(weights)
+    for a, b in blocks(labels.shape):
+        parts.add(labels[a:b])
+    table = parts.result()[0]
     require(table.n == ds.sizes[OBJECT_DIM], "label field and object table disagree")
     return labels, weights, unit, table
 
@@ -198,13 +208,13 @@ def _components(table, src, dst, cells_per_day: int) -> np.ndarray:
     numbering of the retrospective tracks of object tracking).
     """
     z = np.zeros(src.size)
-    return _track.retrospective_tracks(table, _track.Links(src, dst, z, z.astype(int), z),
+    return _track.retrospective_tracks(table, _track.Links(src, dst, z, z.astype(int), z, z),
                                        cells_per_day)
 
 
-def _edges(labels, weights, table, policy: LinkPolicy):
-    """All consecutive-day pairs that share cells, plus the bridges of the gap rule; sorted by
-    (source, target).
+def _edges(labels, weights, table, policy: LinkPolicy, xyz=None):
+    """All consecutive-day pairs that share cells, plus the bridges of the gap rule and the
+    links by distance (no shared cells); sorted by (source, target).
     """
     src, dst, shared = [], [], []
     counts = np.diff(table.base)
@@ -219,19 +229,22 @@ def _edges(labels, weights, table, policy: LinkPolicy):
                                max_gap_days=policy.max_gap_days, link_measure=policy.measure,
                                dominance_measure=policy.dominance_measure,
                                tie_rule=policy.tie_rule,
-                               qualify_days=policy.min_duration_days)
-    bridge = links.gap > 0
+                               qualify_days=policy.min_duration_days,
+                               max_shift_km=policy.max_shift_km, xyz=xyz)
+    bridge = (links.gap > 0) | (links.shared == 0)    # chosen links not in the pairs above
     n_cons = sum(x.size for x in src)
     src = np.concatenate(src + [links.src[bridge]]).astype(np.int64)
     dst = np.concatenate(dst + [links.dst[bridge]]).astype(np.int64)
     shared = np.concatenate(shared + [links.shared[bridge]]).astype(float)
     gap = np.concatenate([np.zeros(n_cons, np.int64), links.gap[bridge].astype(np.int64)])
+    shift = np.concatenate([np.zeros(n_cons), links.shift[bridge]])
     a_src, a_dst = table.area[src], table.area[dst]
     values = {name: _track.measure(name, shared, a_src, a_dst) for name in MEASURES}
     linked = np.concatenate([values[policy.measure][:n_cons] >= policy.threshold,
                              np.ones(int(bridge.sum()), bool)])
     order = np.lexsort((dst, src))
-    out = {"src": src, "dst": dst, "shared": shared, "gap": gap, "linked": linked, **values}
+    out = {"src": src, "dst": dst, "shared": shared, "gap": gap, "linked": linked,
+           "shift": shift, **values}
     return {k: v[order] for k, v in out.items()}, links
 
 
@@ -322,14 +335,59 @@ def pd_isnull(a) -> np.ndarray:
     return np.zeros(a.shape, bool)
 
 
+def _shifted_links(event, target, merged) -> np.ndarray:
+    """Links by distance of every event, those of the events it absorbed included. `target` are
+    the later objects of the links: each one has a single link by distance."""
+    return lm.union_counts(np.asarray(event)[target].astype(np.int64) - 1, target,
+                           len(merged) - 1, np.asarray(merged[1:], np.int64) - 1)
+
+
+def _is_forest(into: np.ndarray) -> bool:
+    """Whether every event is merged into none (0) or another one, without cycles."""
+    k = into.size
+    if not np.all((into >= 0) & (into <= k)):
+        return False
+    jump = np.concatenate(([0], into)).astype(np.int64)
+    for _ in range(k.bit_length()):          # 1, 2, 4... steps up: more than k reach the root
+        jump = jump[jump]
+    return not jump.any()
+
+
+def _with_none(into) -> np.ndarray:
+    """``event_merged_into`` indexed by event number: a 0 (none) in front, of the same type
+    (NumPy joins a plain 0 and ``uint64`` as reals)."""
+    into = np.asarray(into)
+    return np.concatenate((np.zeros(1, into.dtype), into))
+
+
+def _families(merged) -> tuple[np.ndarray, np.ndarray]:
+    """Places of the events in an order where every event is followed by those it absorbed,
+    directly or through others: following ``merged_into`` from event x reaches event e exactly
+    when ``first[e] <= first[x] < after[e]``. Both arrays go by event number (0, none, first)."""
+    into = np.asarray(merged)
+    first, size = np.arange(into.size), np.ones(into.size, np.int64)
+    if into.any():
+        require(into.dtype.kind in "iu" and _is_forest(into[1:]), "event_merged_into is not a "
+                "valid event number, or the events are merged in a cycle", InvariantError)
+        up, size, free = into.tolist(), [1] * into.size, [1] * into.size
+        inner = (lm._depth_order(into[1:].astype(np.int64) - 1) + 1).tolist()
+        for e in inner:                      # every event before the one that absorbed it
+            size[up[e]] += size[e]
+        for e in reversed(inner):            # and after; `free`: the next place inside each one
+            first[e] = place = free[up[e]]
+            free[up[e]], free[e] = place + size[e], place + 1
+    return first, first + size
+
+
 def _reaches(start, goal, merged) -> np.ndarray:
-    """Whether following ``merged_into`` from each event of `start` reaches `goal`."""
-    ok = np.zeros(np.size(start), bool)
-    for i, (e, target) in enumerate(zip(np.asarray(start).tolist(), np.asarray(goal).tolist())):
-        while e and e != target:
-            e = int(merged[e])
-        ok[i] = e == target
-    return ok
+    """Whether following ``merged_into`` from each event of `start` reaches the event `goal`. A
+    value that is not the number of an event (0, NaN, outside the table) neither reaches one nor
+    is reached."""
+    first, after = _families(merged)
+    events = np.arange(1, first.size)
+    known = np.isin(start, events) & np.isin(goal, events)
+    start, goal = (np.where(known, x, 0).astype(np.int64) for x in (start, goal))
+    return known & (first[goal] <= first[start]) & (first[start] < after[goal])
 
 
 # --- the container ---------------------------------------------------------------------------
@@ -400,7 +458,8 @@ class LineageGraph:
 
     def transitions(self) -> xr.Dataset:
         """The transition table: the edges, one row per pair of patches."""
-        return self._dataset[[name for name in _TRANSITION_VARS]].copy(deep=False)
+        names = [*_TRANSITION_VARS, *(("shift_km",) if "shift_km" in self._dataset else ())]
+        return self._dataset[names].copy(deep=False)
 
     def members(self, *, spacetime_event: int | None = None,
                 branch: int | None = None) -> np.ndarray:
@@ -416,7 +475,7 @@ class LineageGraph:
         require(1 <= spacetime_event <= ds.sizes[EVENT_DIM],
                 f"no spacetime event {spacetime_event}")
         event = np.asarray(ds["object_spacetime_event"].values)
-        merged = np.concatenate(([0], np.asarray(ds["event_merged_into"].values)))
+        merged = _with_none(ds["event_merged_into"].values)
         return np.flatnonzero(_reaches(event, np.full(event.size, spacetime_event), merged))
 
     def series(self, *, spacetime_event: int | None = None,
@@ -481,7 +540,10 @@ class LineageGraph:
                 "the maps need the ObjectField the graph was built from")
         nodes = self.members(spacetime_event=spacetime_event, branch=branch)
         g, ods = objects.grid, objects.dataset
-        labels, _, _, table = field_arrays(objects)
+        var = _field_variable(field, objects) if field is not None else None
+        if var is not None and not reads_by_days(var):
+            var = xr.Variable(var.dims, *load([var], Store()))
+        labels, flat_w, _, table = field_arrays(objects)
         T, rows, nx = labels.shape
         times = ods[g.time_dim].values
         member = np.zeros(table.n, bool)
@@ -490,12 +552,11 @@ class LineageGraph:
         first = np.full((rows, nx), -1, np.int64)
         last = np.full((rows, nx), -1, np.int64)
         size = np.zeros(T)
-        values = _field_values(field, objects) if field is not None else None
+        values = Days(var, rows) if var is not None else None
         vsum, vmax = np.zeros((rows, nx)), np.full((rows, nx), np.nan)
         valid_days = np.zeros((rows, nx), np.int64)
         vday = np.full((rows, nx), -1, np.int64)
         daily_max = np.full(T, np.nan)
-        flat_w = field_arrays(objects)[1]
         for t in np.unique(table.day[nodes]):
             lab = labels[t]
             on = (lab > 0) & member[np.where(lab > 0, table.base[t] + lab - 1, 0)]
@@ -504,7 +565,7 @@ class LineageGraph:
             last[on] = t
             size[t] = float(flat_w[on].sum())
             if values is not None:
-                v = np.where(on, values[t], np.nan)
+                v = np.where(on, values[t].astype(float), np.nan)
                 finite = np.isfinite(v)
                 valid_days += finite
                 vsum += np.where(finite, v, 0.0)
@@ -592,7 +653,8 @@ class LineageGraph:
         })
         skip = {"event_number", "event_start", "event_end", "event_duration_days",
                 "event_active_days", "event_bridged_days", "event_left_censored",
-                "event_right_censored", "event_qualified"}
+                "event_right_censored", "event_qualified",
+                "event_n_shifted_links"}              # it stays in the graph
         for name, var in ds.data_vars.items():
             if var.dims == (EVENT_DIM,) and name not in skip:
                 rows[name.split("_", 1)[1]] = ("event", var.values, dict(var.attrs))
@@ -709,7 +771,8 @@ class LineageGraph:
         check_choice("merge_rule", self.merge_rule, MERGE_RULES)
         require(isinstance(self.policy, LinkPolicy), "policy must be a LinkPolicy")
         _track.check_join_rule(self.policy.join_rule, self.policy.max_gap_days,
-                               self.analysis_mode)
+                               self.analysis_mode, self.policy.max_shift_km)
+        _track.check_shift(self.policy.max_shift_km, self.grid.support)
         for names, dim in ((_TRANSITION_VARS, TRANSITION_DIM), (_NODE_VARS, OBJECT_DIM),
                            (_BRANCH_VARS, BRANCH_DIM), (_LINK_VARS, BRANCH_LINK_DIM),
                            (_EVENT_VARS, EVENT_DIM)):
@@ -725,6 +788,20 @@ class LineageGraph:
             missing = [name for name in _V02_VARS if name not in ds.data_vars]
             require(not missing, f"a LineageGraph of schema {self.schema_version} needs "
                     f"{missing}", SchemaError)
+        shifts = self.policy.max_shift_km > 0
+        require(not shifts or parse_version(self.schema_version)[1] >= 3,
+                f"a LineageGraph of schema {self.schema_version} cannot link by distance",
+                SchemaError)
+        for name, dim in _SHIFT_VARS.items():
+            require((name in ds.data_vars) == shifts and (shifts or name not in ds.variables),
+                    f"{name!r} is a data variable exactly when the policy has max_shift_km > 0",
+                    SchemaError)
+            kinds = "f" if name == "shift_km" else "iu"
+            require(not shifts or (ds[name].dims == (dim,) and ds[name].dtype.kind in kinds),
+                    f"{name!r} must be {'real' if kinds == 'f' else 'integer'} along {dim!r}",
+                    SchemaError)
+        require(not shifts or ds["shift_km"].attrs.get("units") == "km",
+                "'shift_km' must have units 'km'", SchemaError)
         for name in _OPEN_VARS:
             if name in ds.data_vars:
                 require(ds[name].dims == (EVENT_DIM,) and ds[name].dtype.kind in "iu",
@@ -768,11 +845,13 @@ class LineageGraph:
         check(v["source_time"] < v["target_time"], "edges must go forward in time")
         order = np.lexsort((dst, src))
         check(order == np.arange(src.size), "edges not sorted by (source, target)")
-        check(v["shared"] > 0, "edges without shared cells")
+        reach = self.policy.max_shift_km
+        moved = v["shared"] == 0 if reach else np.zeros(src.size, bool)
+        check((v["shared"] > 0) | moved, "edges without shared cells")
         days = (v["target_time"] - v["source_time"]) // np.timedelta64(1, "D")
         check(v["gap_days"] == days - 1, "gap_days != target day - source day - 1")
         check((v["gap_days"] == 0) | linked, "a bridge across empty days must be linked")
-        cons = v["gap_days"] == 0
+        cons = (v["gap_days"] == 0) & ~moved
         check(linked[cons] == (v[self.policy.measure][cons] >= self.policy.threshold),
               "linked != the policy on consecutive days")
         check(v["gap_days"] <= self.policy.max_gap_days, "bridge longer than max_gap_days")
@@ -782,9 +861,20 @@ class LineageGraph:
             whole = (_track.run_days(number, src[linked & cons], dst[linked & cons])
                      >= self.policy.min_duration_days)
             check(whole[src[~cons]] & whole[dst[~cons]],
-                  "a bridge joins a run shorter than the minimum duration")
+                  "a bridge or a link by distance joins a run shorter than the minimum duration")
         in_deg = np.bincount(dst[linked], minlength=n)
         out_deg = np.bincount(src[linked], minlength=n)
+        if reach:
+            km = v["shift_km"]
+            check(km[~moved] == 0, "shift_km on an edge with shared cells")
+            check((km[moved] >= 0) & (km[moved] <= reach * (1 + _track._TIE)),
+                  "a link by distance longer than max_shift_km")
+            for name in MEASURES:
+                check(v[name][moved] == 0, f"{name} > 0 on a link by distance")
+            check(linked[moved] & (v["gap_days"][moved] == 0),
+                  "a link by distance must be linked and join consecutive days")
+            check((out_deg[src[moved]] == 1) & (in_deg[dst[moved]] == 1),
+                  "a link by distance joins an object that has another link")
         check(v["in_degree"] == in_deg, "in_degree != linked edges into the node")
         check(v["out_degree"] == out_deg, "out_degree != linked edges out of the node")
         check(v["node_type"] == _node_types(in_deg, out_deg), "node_type != degrees")
@@ -810,7 +900,13 @@ class LineageGraph:
         event = v["object_spacetime_event"]
         check((event >= 1) & (event <= k), "object_spacetime_event outside the event table")
         check(v["event_number"] == np.arange(1, k + 1), "event numbers must be 1..k")
-        merged = np.concatenate(([0], v["event_merged_into"]))
+        into = v["event_merged_into"]
+        if into.dtype.kind not in "iu" or not _is_forest(into) or not np.all(
+                (event >= 1) & (event <= k)):    # the checks below follow these numbers
+            raise InvariantError("; ".join(dict.fromkeys(problems + [
+                "event_merged_into or object_spacetime_event is not a valid event number, or the "
+                "events are merged in a cycle"])))
+        merged = _with_none(into)
         if self.analysis_mode == "retrospective":
             check(merged == 0, "retrospective events are never merged into others")
             check(event[src[linked]] == event[dst[linked]], "a link joins two events")
@@ -872,20 +968,25 @@ class LineageGraph:
             for name in ("object_intensity_mean", "object_intensity_max",
                          "object_intensity_cumulative"):
                 check(np.isfinite(v[name]) == (count > 0), f"{name}: missing support mismatch")
+        if reach and not problems:       # the count follows the merges, checked above
+            check(v["event_n_shifted_links"] == _shifted_links(event, dst[moved], merged),
+                  "event_n_shifted_links != the links by distance of the event")
         if problems:
             raise InvariantError("; ".join(dict.fromkeys(problems)))
 
-    def check_against(self, objects: ObjectField) -> None:
+    def check_against(self, objects: ObjectField, *, scratch_dir: str | PathLike | None = None,
+                      max_working_bytes: int | None = None) -> None:
         """Compare with the ObjectField: run ids, nodes and the edges recomputed from its label
-        field (computes the field).
-        """
+        field. It builds the graph again: `scratch_dir` and `max_working_bytes` are those of
+        `build_lineage`."""
         require(objects.provenance.run_id == self.source_objects_run_id,
                 "source objects run id differs")
         require(objects.grid == self.grid, "grid differs from the objects")
         expected = build_lineage(objects, policy=self.policy, analysis_mode=self.analysis_mode,
-                                 merge_rule=self.merge_rule, provenance=self.provenance)
+                                 merge_rule=self.merge_rule, provenance=self.provenance,
+                                 scratch_dir=scratch_dir, max_working_bytes=max_working_bytes)
         a, b = self._dataset, expected._dataset
-        names = [*_TRANSITION_VARS, *_NODE_VARS]
+        names = [*_TRANSITION_VARS, *_NODE_VARS, *(_SHIFT_VARS if self.policy.max_shift_km else ())]
         if self._has_open_days:          # a 0.1 graph keeps the window censoring only
             names += [*_V02_VARS, "event_left_censored", "event_right_censored",
                       "branch_left_censored", "branch_right_censored"]
@@ -963,8 +1064,15 @@ def _track_min_days(objects: ObjectField) -> int:
     return int(recipe.steps[-1].min_duration_days or 1)
 
 
-def _open_days(objects: ObjectField, labels: np.ndarray, table, event: np.ndarray,
-               merged: np.ndarray, start: np.ndarray, end: np.ndarray, gap: int):
+def _days_with_holes(labels: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Whether, each day, some cell that has a patch at some time has no data."""
+    used = labels.max(axis=0) > 0
+    return np.concatenate([(~valid[a:b] & used).any(axis=(1, 2)) for a, b in blocks(valid.shape)])
+
+
+def _open_days(labels: np.ndarray, valid: np.ndarray, holes: np.ndarray, table,
+               event: np.ndarray, merged: np.ndarray, start: np.ndarray, end: np.ndarray,
+               gap: int):
     """Days open for missing data next to the ends of every event.
 
     For the last day e of event i, C_e are the cells of the objects of the event that day (in
@@ -972,39 +1080,50 @@ def _open_days(objects: ObjectField, labels: np.ndarray, table, event: np.ndarra
     some cell of C_e has no data (``valid`` of the objects is False); the walk stops after more
     than `gap` days in a row without an open day, or at the end of the source (in monitoring,
     the cut). The result is the distance from e to the last open day (0 if none). The same
-    backwards from the first day. Reads the ``valid`` layer as the flat view of `labels`, one
-    day at a time (no copy unless its dims are not in (time, spatial) order)."""
-    g = objects.grid
-    valid = np.asarray(objects.dataset["valid"].transpose(g.time_dim, *g.spatial_dims).values)
-    if g.support == "line":
-        valid = valid[:, None, :]
-    valid = flat(valid)
+    backwards from the first day. The walks of all the events advance together, in one pass over
+    the days each way, and look at ``valid`` on the days `holes` (`_days_with_holes`) only."""
     T, k = labels.shape[0], start.size
     left, right = np.zeros(k, np.int64), np.zeros(k, np.int64)
-
-    def walk(cells: np.ndarray, d0: int, step: int) -> int:
-        last, run, d = d0, 0, d0 + step
-        while 0 <= d < T:
-            if not valid[d][cells].all():
-                last, run = d, 0
-            else:
-                run += 1
-                if run > gap:
-                    break
-            d += step
-        return abs(last - d0)
-
-    for i in range(k):
-        for d0, step, out in ((int(end[i]), 1, right), (int(start[i]), -1, left)):
-            nodes = np.arange(table.base[d0], table.base[d0 + 1])
-            mine = nodes[_reaches(event[nodes], np.full(nodes.size, i + 1), merged)]
-            cells = np.isin(labels[d0], table.label[mine])
-            out[i] = walk(cells, d0, step)
+    first, after = _families(merged)
+    for origin, step, out in ((end, 1, right), (start, -1, left)):
+        order = np.argsort(origin, kind="stable")
+        at = np.searchsorted(origin[order], np.arange(T + 1))
+        walks: list[list] = []          # event, its cells, last open day, days since then
+        for d in range(T)[::step]:
+            if walks:
+                has_data, going = valid[d].ravel() if holes[d] else None, []
+                for walk in walks:
+                    if has_data is not None and not has_data[walk[1]].all():
+                        walk[2:] = d, 0
+                    else:
+                        walk[3] += 1
+                    if walk[3] <= gap:
+                        going.append(walk)
+                    else:
+                        out[walk[0]] = abs(walk[2] - origin[walk[0]])
+                walks = going
+            here = order[at[d]:at[d + 1]]
+            if not here.size:
+                continue
+            day = labels[d].ravel()
+            cells = np.flatnonzero(day)
+            # the cells of an event and of those it absorbed are together in this order
+            own = first[event[table.base[d]:table.base[d + 1]]][day[cells] - 1]
+            by = np.argsort(own, kind="stable")
+            cells, own = cells[by], own[by]
+            # copies: a view would keep the cells of every patch of the day
+            groups = [cells[a:b].copy() for a, b in zip(np.searchsorted(own, first[here + 1]),
+                                                        np.searchsorted(own, after[here + 1]))]
+            walks += [[i, mine, d, 0] for i, mine in zip(here.tolist(), groups)]
+        for walk in walks:
+            out[walk[0]] = abs(walk[2] - origin[walk[0]])
     return left, right
 
 
-def _field_values(field, objects: ObjectField) -> np.ndarray:
-    """Validate cell identity before materializing the intensity field's flat view."""
+def _field_variable(field, objects: ObjectField) -> xr.Variable:
+    """The intensity field with the dims in the order of the objects, once checked that its
+    cells and days are theirs. Its values are not read, unless they are not numbers: those are
+    all converted here."""
     g, ods = objects.grid, objects.dataset
     require(isinstance(field, xr.DataArray), "field must be an xarray.DataArray")
     dims = (g.time_dim, *g.spatial_dims)
@@ -1024,10 +1143,10 @@ def _field_values(field, objects: ObjectField) -> np.ndarray:
         require(a.transpose(*b.dims).variable.equals(b.variable),
                 f"field coordinate {name!r} differs from the objects; explicitly align "
                 "the field before calling build_lineage or maps (no automatic reordering)")
-    values = np.asarray(field.transpose(*dims).values, dtype=float)
-    if g.support == "line":
-        values = values[:, None, :]
-    return flat(values)
+    var = field.transpose(*dims).variable
+    if var.dtype.kind in "biuf":
+        return var
+    return xr.Variable(var.dims, np.asarray(var.values, dtype=float))
 
 
 def _volume_extras(objects: ObjectField) -> dict:
@@ -1069,7 +1188,7 @@ def _group_vars(ds, prefix, dim, own, k, m, parent, labels, weights, table, time
         ds["event_n_merges"] = (dim, m["merge"].astype(np.int64))
     ds[f"{prefix}_left_censored"] = (dim, m["start"] == 0)
     ds[f"{prefix}_right_censored"] = (dim, m["end"] == T - 1)
-    foot = lm.footprint_metrics(labels, weights, table, np.arange(table.n), own, k,
+    foot = lm.footprint_metrics(labels, weights, table, own, k,
                                 parent=parent, columns=extra.get("columns"),
                                 column_weight=extra.get("column_weight"),
                                 depth=extra.get("depth"))
@@ -1115,7 +1234,8 @@ def _group_vars(ds, prefix, dim, own, k, m, parent, labels, weights, table, time
 def build_lineage(objects: ObjectField, *, policy: LinkPolicy | None = None,
                   analysis_mode: str | None = None, merge_rule: str = "new_event",
                   field: xr.DataArray | None = None, weighted: bool = True,
-                  provenance: Provenance | None = None) -> LineageGraph:
+                  provenance: Provenance | None = None, scratch_dir: str | PathLike | None = None,
+                  max_working_bytes: int | None = None) -> LineageGraph:
     """Genealogy of the daily patches of `objects` (genealogy).
 
     `policy` defaults to the policy of the recipe's track step (`LinkPolicy.from_track`), so
@@ -1126,7 +1246,12 @@ def build_lineage(objects: ObjectField, *, policy: LinkPolicy | None = None,
     keeps the dominant one, as object tracking does with tracks. `field` (off by default) adds
     intensity metrics: a DataArray on the grid and days of the objects, for example
     ``mask.intensity``; the daily spatial mean is weighted by the cell measure unless
-    ``weighted=False``. Computes the label field (eager).
+    ``weighted=False``.
+
+    It goes over the maps of the objects by blocks of days. Lazy ones (the objects were opened
+    from a file with ``chunks``) are copied, 5 bytes per cell and day, and so is a lazy `field`
+    whose chunks hold too many days to be read by days. `scratch_dir` and `max_working_bytes`
+    say where to and how much, as in `build_objects`.
     """
     require(isinstance(objects, ObjectField), "objects must be an ObjectField")
     require(objects.has_label, "the ObjectField has no patches (no segment step)")
@@ -1142,13 +1267,28 @@ def build_lineage(objects: ObjectField, *, policy: LinkPolicy | None = None,
     require(mode == "retrospective" or objects.analysis_mode == "monitoring",
             "a monitoring lineage needs objects built in monitoring mode")
     check_choice("merge_rule", merge_rule, MERGE_RULES)
-    _track.check_join_rule(policy.join_rule, policy.max_gap_days, mode)
+    _track.check_join_rule(policy.join_rule, policy.max_gap_days, mode, policy.max_shift_km)
+    _track.check_shift(policy.max_shift_km, objects.grid.support)
     g, ods = objects.grid, objects.dataset
-    labels, weights, unit, table = field_arrays(objects)
+    field_var = _field_variable(field, objects) if field is not None else None
+    maps = [ods["label"].variable, ods["valid"].variable]
+    if field is not None and not reads_by_days(field_var):
+        maps.append(field_var)
+    store = open_store(sum(v.size * v.dtype.itemsize for v in maps if not in_memory(v)),
+                       scratch_dir, max_working_bytes, "the maps of the objects")
+    label, valid, *field_values = load(maps, store)
+    if field_values:
+        field_var = xr.Variable(field_var.dims, *field_values)
+    labels, weights, unit, table = field_arrays(objects, label)
+    valid = valid.reshape(labels.shape)
+    node_int = (lm.node_intensity(labels, weights, table, Days(field_var, labels.shape[1]),
+                                  weighted) if field is not None else None)
     n, T = table.n, labels.shape[0]
     times = ods[g.time_dim].values
     cells_per_day = labels.shape[1] * labels.shape[2]
-    e, _ = _edges(labels, weights, table, policy)
+    xyz = (_track.shift_points(labels, *_morph.cell_coords(*_morph.axes(ods, g)))
+           if policy.max_shift_km else None)
+    e, _ = _edges(labels, weights, table, policy, xyz)
     src, dst, linked = e["src"], e["dst"], e["linked"]
     by_area = policy.tie_rule == "largest_area"
 
@@ -1199,6 +1339,13 @@ def build_lineage(objects: ObjectField, *, policy: LinkPolicy | None = None,
     for name in MEASURES:
         ds[name] = (TRANSITION_DIM, e[name], {"units": "1"})
     ds["linked"] = (TRANSITION_DIM, linked)
+    if policy.max_shift_km:
+        ds["shift_km"] = (TRANSITION_DIM, e["shift"], {
+            "units": "km", "long_name": "distance between the nearest cells of a link by "
+                                        "distance (shared = 0); 0 on an edge with shared cells"})
+        ds["event_n_shifted_links"] = (
+            EVENT_DIM, _shifted_links(event, dst[e["shared"] == 0], merged).astype(np.int64),
+            {"long_name": "links by distance (no shared cells) of the event"})
     for name, values in flags.items():
         ds[name] = (TRANSITION_DIM, values)
 
@@ -1225,9 +1372,6 @@ def build_lineage(objects: ObjectField, *, policy: LinkPolicy | None = None,
     for name in names:
         ds[name] = ods[name].variable
     coords = {name.split("_", 1)[1]: np.asarray(ods[name].values, float) for name in names}
-    values = _field_values(field, objects) if field is not None else None
-    node_int = (lm.node_intensity(labels, weights, table, values, weighted)
-                if values is not None else None)
     field_units = field.attrs.get("units", "") if field is not None else ""
     if node_int is not None:
         method = ("cell measure: mean (weighted)" if weighted
@@ -1275,7 +1419,8 @@ def build_lineage(objects: ObjectField, *, policy: LinkPolicy | None = None,
     # censoring by missing data next to the ends of the events; branches unchanged
     first = np.searchsorted(times, ds["event_start"].values)
     last = np.searchsorted(times, ds["event_end"].values)
-    open_left, open_right = _open_days(objects, labels, table, event, merged, first, last,
+    holes = _days_with_holes(labels, valid)
+    open_left, open_right = _open_days(labels, valid, holes, table, event, merged, first, last,
                                        int(policy.max_gap_days))
     for name, values in zip(_OPEN_VARS, (open_left, open_right)):
         ds[name] = (EVENT_DIM, values, {"units": "days", "long_name": _OPEN_LONG_NAMES[name]})
@@ -1288,7 +1433,7 @@ def build_lineage(objects: ObjectField, *, policy: LinkPolicy | None = None,
     # structural and stays known
     b_first = np.searchsorted(times, ds["branch_start"].values)
     b_last = np.searchsorted(times, ds["branch_end"].values)
-    b_left, b_right = _open_days(objects, labels, table, branch, np.zeros(nb + 1, np.int64),
+    b_left, b_right = _open_days(labels, valid, holes, table, branch, np.zeros(nb + 1, np.int64),
                                  b_first, b_last, int(policy.max_gap_days))
     numbers = np.arange(1, nb + 1)
     b_left = np.where(np.isin(numbers, link_pairs[:, 1]), 0, b_left)

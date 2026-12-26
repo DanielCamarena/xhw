@@ -201,6 +201,7 @@ EXPECTED_FIELDS = {
         ("tie_rule", "Literal['lowest_id', 'largest_area'] | None", False),
         ("branch_rule", "Literal['inherit', 'terminate_and_create'] | None", False),
         ("max_cells", "int | None", False),
+        ("max_shift_km", "float | None", False),
     ],
     "SpatialRecipe": [
         ("input_layer", "Literal['exceedance', 'event_membership']", True),
@@ -214,7 +215,7 @@ EXPECTED_FIELDS = {
                               "'target_fraction', 'shared']", False),
         ("tie_rule", "Literal['lowest_id', 'largest_area']", False),
         ("join_rule", "Literal['join_then_qualify', 'qualify_then_join']", False),
-        ("min_duration_days", "int", False),
+        ("min_duration_days", "int", False), ("max_shift_km", "float", False),
     ],
     "LineageGraph": [
         ("_dataset", "xr.Dataset", True), ("grid", "GridSpec", True),
@@ -311,10 +312,14 @@ EXPECTED_SIGNATURES = {
     "build_lineage": "(objects: 'ObjectField', *, policy: 'LinkPolicy | None' = None, "
                      "analysis_mode: 'str | None' = None, merge_rule: 'str' = 'new_event', "
                      "field: 'xr.DataArray | None' = None, weighted: 'bool' = True, "
-                     "provenance: 'Provenance | None' = None) -> 'LineageGraph'",
+                     "provenance: 'Provenance | None' = None, "
+                     "scratch_dir: 'str | PathLike | None' = None, "
+                     "max_working_bytes: 'int | None' = None) -> 'LineageGraph'",
     "build_objects": "(mask: 'XMask', *, recipe: 'SpatialRecipe | None' = None, "
                      "analysis_mode: 'str' = 'retrospective', calibration=None, "
-                     "provenance: 'Provenance | None' = None) -> 'ObjectField'",
+                     "provenance: 'Provenance | None' = None, "
+                     "scratch_dir: 'str | PathLike | None' = None, "
+                     "max_working_bytes: 'int | None' = None) -> 'ObjectField'",
     "compare_objects": "(a: 'ObjectField', b: 'ObjectField') -> 'xr.Dataset'",
     "detect": "(ds: 'xr.Dataset', *, variable: 'str | tuple[str, ...]', grid: 'GridSpec', "
               "definition: 'DefinitionSpec', baseline_result: 'BaselineResult', "
@@ -336,8 +341,11 @@ EXPECTED_SIGNATURES = {
     "neighbor_fraction": "(mask: 'XMask', *, footprint: 'Footprint', "
                          "layer: 'str' = 'exceedance') -> 'xr.DataArray'",
     "partition_merges": "(objects: 'ObjectField', mask: 'XMask', *, "
-                        "policy: 'LinkPolicy | None' = None, "
-                        "provenance: 'Provenance | None' = None) -> 'ObjectField'",
+                        "policy: 'LinkPolicy | None' = None, method: 'str' = 'nearest', "
+                        "metric: 'str' = 'index', "
+                        "provenance: 'Provenance | None' = None, "
+                        "scratch_dir: 'str | PathLike | None' = None, "
+                        "max_working_bytes: 'int | None' = None) -> 'ObjectField'",
 }
 
 # Fields with a default value (their repr); required fields are covered by EXPECTED_FIELDS.
@@ -353,10 +361,11 @@ EXPECTED_DEFAULTS = {
     "EventCatalog": {"schema_version": "'0.2'"},
     "Footprint": {"connectivity": "None", "radius_km": "None", "offsets": "None",
                   "vertical_gap_m": "None"},
-    "LineageGraph": {"schema_version": "'0.2'"},
+    "LineageGraph": {"schema_version": "'0.3'"},
     "LinkPolicy": {"measure": "'overlap_smaller'", "threshold": "0.0", "max_gap_days": "0",
                    "dominance_measure": "'overlap_smaller'", "tie_rule": "'lowest_id'",
-                   "join_rule": "'join_then_qualify'", "min_duration_days": "1"},
+                   "join_rule": "'join_then_qualify'", "min_duration_days": "1",
+                   "max_shift_km": "0.0"},
     "MinArea": {"value": "None", "floor_km2": "None"},
     "NativeGrid": {"regridded_from": "None"},
     "ObjectField": {"schema_version": "'0.2'"},
@@ -365,7 +374,8 @@ EXPECTED_DEFAULTS = {
     "RecipeStep": {"footprint": "None", "min_area": "None", "min_duration_days": "None",
                    "max_gap_days": "None", "join_rule": "None", "min_overlap": "None",
                    "link_measure": "None", "dominance_measure": "None", "tie_rule": "None",
-                   "branch_rule": "None", "max_cells": "None"},
+                   "branch_rule": "None", "max_cells": "None",
+                   "max_shift_km": "None"},
     "SourceRef": {"version": "None", "query": "None", "checksum": "None"},
     "XMask": {"schema_version": "'0.2'"},
 }
@@ -508,7 +518,10 @@ EXPECTED_METHOD_SIGNATURES = {
     'LineageGraph.node_type_names': ('method', "(self) -> 'np.ndarray'"),
     'LineageGraph.to_dataset': ('method', "(self) -> 'xr.Dataset'"),
     'LineageGraph.check_invariants': ('method', "(self) -> 'None'"),
-    'LineageGraph.check_against': ('method', "(self, objects: 'ObjectField') -> 'None'"),
+    'LineageGraph.check_against': ('method',
+        "(self, objects: 'ObjectField', *, "
+        "scratch_dir: 'str | PathLike | None' = None, "
+        "max_working_bytes: 'int | None' = None) -> 'None'"),
     'LinkPolicy.from_track': ('classmethod', "(cls, step) -> 'LinkPolicy'"),
     'MinArea.default': ('classmethod', "(cls) -> 'MinArea'"),
     'MinArea.none': ('classmethod', "(cls) -> 'MinArea'"),
@@ -538,7 +551,7 @@ EXPECTED_METHOD_SIGNATURES = {
         "dominance_measure: 'str | None' = None, "
         "tie_rule: 'str | None' = None, "
         "branch_rule: 'str | None' = None, "
-        "join_rule: 'str | None' = None) -> 'RecipeStep'"),
+        "join_rule: 'str | None' = None, max_shift_km: 'float' = 0.0) -> 'RecipeStep'"),
     'RecipeStep.rule': ('method', "(self, name: 'str') -> 'str'"),
     'SpatialRecipe.default': ('classmethod', "(cls) -> 'SpatialRecipe'"),
     'SpatialRecipe.has_segment': ('property', ''),

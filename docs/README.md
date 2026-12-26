@@ -23,6 +23,7 @@ which scientific choices affect the result, and how to reproduce it?**
 | Understand exceedance versus membership versus validity | [Pipeline: read an XMask](PIPELINE.md#read-an-xmask-correctly) |
 | Turn hourly data into daily TX/TN | [Pipeline: quality](PIPELINE.md#quality-before-detection), [ERA5 tutorial](https://github.com/DanielCamarena/xhw-benchmark/blob/main/docs/TUTORIALS.md#era5) in xhw-benchmark |
 | Build patches, track them, read splits and merges | [Objects and genealogy](OBJECTS.md) |
+| Process a large domain with little memory | [Objects: memory or temporary files](OBJECTS.md#large-domains-memory-or-temporary-files) |
 | Relate atmospheric and marine events (concurrence, precedence) | [Compound events and coupling](COMPOUND.md) |
 | Compute sizes, intensities and frequencies | [Metrics](METRICS.md) |
 | Draw maps, series and genealogy diagrams | [Plotting](PLOTTING.md) |

@@ -53,13 +53,17 @@ def is_line(grid) -> bool:
     return grid.support == "line"
 
 
+def check_support(grid) -> None:
+    require(grid.support in ("line", "surface", "volume"),
+            "objects need a line, a surface or a volume support", NotSupportedError)
+
+
 def axes(ds, grid):
     """Latitude and longitude of a surface or a volume: both 1-D (along y and along x) or both
     2-D (curvilinear grids, dims y and x). A line has no horizontal coordinates: ``(None,
     None)`` (its coordinate is ``coords.along``).
     """
-    require(grid.support in ("line", "surface", "volume"),
-            "objects need a line, a surface or a volume support", NotSupportedError)
+    check_support(grid)
     if grid.support == "line":
         return None, None
     y_dim, x_dim = grid.spatial_dims[-2:]

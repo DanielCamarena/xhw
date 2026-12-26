@@ -253,7 +253,7 @@ def test_netcdf_round_trip(tmp_path):
     path = tmp_path / "lineage.nc"
     g.to_dataset().to_netcdf(path, engine="h5netcdf")
     with xr.open_dataset(path, engine="h5netcdf") as ds:
-        assert ds.attrs["xhw_schema_version"] == "0.2"
+        assert ds.attrs["xhw_schema_version"] == "0.3"
         back = xhw.LineageGraph.from_dataset(ds.load())
     back.check_invariants()
     assert ev(back, "open_days_left") == [1] and ev(back, "open_days_right") == [2]
@@ -504,7 +504,7 @@ V02 = ("event_open_days_left", "event_open_days_right", "branch_open_days_left",
 
 def test_a_built_graph_declares_the_current_schema_and_a_read_one_its_file():
     _, g = graph_of(EVENT)
-    assert g.schema_version == "0.2" and g.to_dataset().attrs["xhw_schema_version"] == "0.2"
+    assert g.schema_version == "0.3" and g.to_dataset().attrs["xhw_schema_version"] == "0.3"
     old = xhw.LineageGraph.from_dataset(schema_01(g))
     assert old.schema_version == "0.1"
 
@@ -530,12 +530,12 @@ def test_event_open_days_without_the_branch_ones_are_not_a_schema():
 
 def test_a_newer_minor_is_read_with_a_warning_and_keeps_its_version():
     _, g = graph_of(EVENT, [(11, 3)])
-    ds = g.to_dataset().assign_attrs(xhw_schema_version="0.3")
+    ds = g.to_dataset().assign_attrs(xhw_schema_version="0.4")
     with pytest.warns(xhw.XHWSchemaWarning, match="newer"):
         newer = xhw.LineageGraph.from_dataset(ds)
     newer.check_invariants()
-    assert newer.schema_version == "0.3"
-    assert newer.to_dataset().attrs["xhw_schema_version"] == "0.3"
+    assert newer.schema_version == "0.4"
+    assert newer.to_dataset().attrs["xhw_schema_version"] == "0.4"
     assert ev(newer, "open_days_right") == [1]
     with pytest.warns(xhw.XHWSchemaWarning), pytest.raises(SchemaError, match="needs"):
         xhw.LineageGraph.from_dataset(ds.drop_vars("event_qualified"))

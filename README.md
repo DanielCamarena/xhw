@@ -239,9 +239,10 @@ measured differences between engines.
 | Holes | `RecipeStep.fill_holes(max_cells=...)`: fills what a single patch encloses, without joining patches |
 | Area filter | `MinArea.default()` (at least 4 grid cells, `kind="cells"`), `none()`, `percentile`, `domain_fraction`, `absolute_km`/`km2`/`km3` |
 | Persistence | `RecipeStep.persist(...)` per cell on the processed geometry |
-| Tracking | `RecipeStep.track(min_overlap, max_gap_days, min_duration_days, link_measure=..., join_rule=...)`; `link_measure` is `overlap_smaller`, `iou`, `source_fraction` or `target_fraction`; `analysis_mode` is `retrospective` or `monitoring` |
-| Genealogy | `LinkPolicy(measure, threshold, max_gap_days, join_rule)`; `merge_rule` is `new_event` or `survivor` |
+| Tracking | `RecipeStep.track(min_overlap, max_gap_days, min_duration_days, link_measure=..., join_rule=..., max_shift_km=...)`; `link_measure` is `overlap_smaller`, `iou`, `source_fraction` or `target_fraction`; `analysis_mode` is `retrospective` or `monitoring` |
+| Genealogy | `LinkPolicy(measure, threshold, max_gap_days, join_rule, max_shift_km)`; `merge_rule` is `new_event` or `survivor` |
 | Other tools | `partition_merges`, `ingest_objects` / `compare_objects` (external labels), `neighbor_fraction` |
+| Memory | `scratch_dir=...` keeps the maps of the result in temporary files; `max_working_bytes=...` limits those in memory. Same result ([guide](https://github.com/DanielCamarena/xhw/blob/main/docs/OBJECTS.md#large-domains-memory-or-temporary-files)) |
 
 ---
 

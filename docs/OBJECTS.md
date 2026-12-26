@@ -125,7 +125,8 @@ objects.check_against(mask)
 ```
 
 The track step must be last and directly follow segmentation (or its `fill_holes`). Overlap uses the
-**same grid cells**; it does not advect a patch or link by distance alone.
+**same grid cells**; it does not advect a patch. Linking by distance is a separate option, off by
+default ([Links by distance](#links-by-distance)).
 
 | `link_measure` | Formula, with shared measure I and source/target sizes A/B |
 |---|---|
@@ -151,6 +152,50 @@ in monitoring, the day an object reappears its new run has no known duration yet
 track duration filter separately from temporal persistence. Retrospective IDs use the complete
 analysis window; monitoring assigns IDs forward under dominance/tie/branch rules.
 Successive calls are complete-window computations, not a persistent tracker service.
+
+### Links by distance
+
+A small patch that moves farther than its own width in one day no longer shares a cell with
+itself, and its track is cut in two. `max_shift_km` links those loose ends:
+
+```python
+step = xhw.RecipeStep.track(min_duration_days=5, max_shift_km=60,
+                            join_rule="qualify_then_join")
+```
+
+- Only a patch with **no** link to the next day and a patch with **no** link to the previous day
+  are linked, one to one, the nearest pair first (equal distance: the lowest numbers). It creates
+  no split and no merge.
+- The distance is the great circle between the centres of their two nearest cells. Two patches
+  that share a cell are decided by `min_overlap` only.
+- It needs a surface and `max_gap_days=0`. The default, 0, is off; the maximum is 10000 km.
+- Memory: about 60 bytes per pair of loose ends within reach on the same two days. 2000 × 2000
+  loose ends, all within reach of each other, take about 0.25 GB and 10 s.
+- In the graph, such a link has `shared = 0` and its distance in `shift_km`;
+  `event_n_shifted_links` counts them per event. Use them to inspect the links, or to repeat
+  the analysis without them.
+
+The value is a speed: 100 km per day is about 1.2 m/s. There is no recommended one. Justify it
+with the speed of the phenomenon and compare at least two values. The link states that the
+patches are **near**, not that one is the other displaced.
+
+`join_rule` matters here. With `join_then_qualify` (the default), pieces too short to count
+can add up to a track; `qualify_then_join` links only runs that last the minimum duration by
+themselves, and is retrospective only. Number of tracks in five tested cases, with 100 km:
+
+| Case (P90, minimum duration) | Off | `join_then_qualify` | `qualify_then_join` |
+|---|---|---|---|
+| Sea, Peru (5 days) | 239 | 236 | 233 |
+| Sea, North Pacific (5 days) | 1654 | 1656 | 1616 |
+| Air, Peruvian land (3 days) | 1026 | 1111 | 989 |
+| Air, Queensland (3 days) | 537 | 552 | 530 |
+| Air, Red Sea (3 days) | 969 | 981 | 952 |
+
+The air domains are small for systems that travel hundreds of kilometres per day.
+
+The open days next to the ends of an event (`event_open_days_left`/`right`) look at missing
+data in the cells the event occupied, not in those within `max_shift_km`: missing data around
+an end can hide a link by distance without being reported there.
 
 ![Daily labels and retrospective track identifiers](assets/synthetic/objects.png)
 
@@ -200,6 +245,82 @@ when some IDs coincide in a particular retrospective configuration. Genealogy
 records association/precedence under overlap rules; it does not attribute causes.
 Optional `partition_merges` creates a new partitioned ObjectField rather than
 rewriting the source labels; it answers a different geometry question.
+By default each merged cell goes to the nearest parent cell on the index grid, so a
+part can hold a piece that touches no cell of its parent when the patch is not
+convex. `method="geodesic"` measures distance along paths inside the patch, with
+the neighbourhood of the last segment step, so every piece of a part holds cells of
+its parent. `metric="km"` (surfaces) measures in kilometres, which matters away from
+the equator; it does not avoid those loose pieces by itself. Both are optional.
+
+Partitioning, with any method, changes the events and not only the borders. Without it,
+waves that touch once stay in the same event, and on a large domain over several years
+one event can gather most of the wave cells. With it, each parent keeps its own part:
+the largest event shrinks and the number of events grows, often several times. Choose it
+for the question, not to repair a result: keep the merges to study how waves join and
+separate; partition them to follow each wave as its own object. State the choice with the
+result.
+
+## Large domains: memory or temporary files
+
+What grows with the length of the record is the maps of the result. `build_objects` makes six:
+`label` and `track_id` take 4 bytes per cell and day each, and `valid`, `processed_mask`, `added`
+and `removed` 1 byte each. That is **12 bytes per cell and day** (8 without a track step, 4
+without a segment step). You choose where they are kept:
+
+| | In memory (default) | In temporary files |
+|---|---|---|
+| How to ask for it | Nothing to add | `scratch_dir="D:/scratch"`, an existing folder |
+| Memory of the program | The maps plus 1 to 2 GiB | 1 to 2 GiB in the cases measured |
+| Disk | None | The size of the maps, while the result is in use |
+| Time | | Nearly the same while the system has free memory to hold the files; longer without it |
+| Result | The same, bit by bit | The same, bit by bit |
+
+```python
+objects = xhw.build_objects(mask, recipe=recipe, scratch_dir="D:/scratch")
+graph = xhw.build_lineage(objects)      # reads the maps where they are
+```
+
+**Which one.** Multiply before starting. The North Pacific at 0.25°, 35 years: 12,784 days × 120 × 280
+cells × 12 bytes = 4.8 GiB of maps, and 6.6 GiB with the rest of the program. If that fits in the
+free memory, keep the default; if not, use `scratch_dir`, which takes 1.9 GiB there.
+
+- **Warning and limit.** More than 4 GiB of maps in memory give a warning before starting, and
+  the calculation goes on. With `max_working_bytes` there is no warning: if the maps take more,
+  it stops with a `MemoryError` before computing anything. Only the new maps count, not the
+  rest of the program.
+- **Temporary files.** Their room is reserved before starting: if there is not enough, it is an
+  error then and not halfway. They go away by themselves when nothing uses the result any more,
+  also if the program is interrupted, so save the result to keep it. Use a local disk, not a
+  folder that is synchronised (Dropbox, OneDrive).
+- **The input.** Open it with `chunks`, of less than 100 MB each: data already in memory stay
+  there in both modes.
+- **The other functions.** `partition_merges` makes new maps and takes the same two arguments.
+  `build_lineage` and `graph.check_against` take them too, but need new maps only when the objects
+  were opened from a file with `chunks` (5 bytes per cell and day). `compare_objects`, `graph.maps`,
+  `build_compound_phases` and `build_coupling_graph` read whole maps into memory.
+
+To save a result without loading its maps at once, write them one by one, in chunks of days:
+
+```python
+ds = objects.to_dataset()
+maps = [name for name in ds.data_vars if ds[name].dims == ds["label"].dims]
+chunks = (min(64, ds["label"].shape[0]), *ds["label"].shape[1:])      # 64 days of the whole grid
+ds.drop_vars(maps).to_netcdf("objects.nc", engine="h5netcdf")
+for name in maps:
+    ds[[name]].to_netcdf("objects.nc", engine="h5netcdf", mode="a", encoding={
+        name: {"zlib": True, "complevel": 1, "chunksizes": chunks}})
+```
+
+To use it without loading them, open it with `chunks`:
+
+```python
+ds = xr.open_dataset("objects.nc", engine="h5netcdf", chunks={})
+objects = xhw.ObjectField.from_dataset(ds)
+graph = xhw.build_lineage(objects, scratch_dir="D:/scratch")
+```
+
+The maps then stay in the file until they are used, so do not replace or delete it meanwhile.
+Without `chunks`, `from_dataset` reads them into memory.
 
 ## Catalog export qualification
 

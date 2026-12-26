@@ -37,6 +37,23 @@ Files written by 0.1.x read the same, with the same identifiers.
   `join_rule`. `"join_then_qualify"` is what they did and stays the default;
   `"qualify_then_join"` joins only the runs that last the minimum duration by themselves, the
   order of Hobday et al. (2016). With a gap it is retrospective only.
+- **Partition of merges inside the patch and in kilometres.** `partition_merges` takes
+  `method="geodesic"`, which gives each cell to the parent that is nearest along paths inside
+  the patch and leaves no piece away from its parent, and `metric="km"` (surfaces), which
+  measures great-circle distances. The defaults (`"nearest"`, `"index"`) give the same result
+  as before.
+- **Links by distance between days.** `RecipeStep.track` and `LinkPolicy` take `max_shift_km`
+  (surfaces; 0, off, by default): a patch that ends and a patch that starts the next day without
+  sharing a cell are linked if they are at most that many kilometres apart, one to one, the nearest
+  first. The graph records the distance of each such link (`shift_km`) and how many each
+  event has (`event_n_shifted_links`). See
+  [Links by distance](docs/OBJECTS.md#links-by-distance).
+- **Large domains with little memory.** `build_objects`, `build_lineage`, `partition_merges` and
+  `LineageGraph.check_against` take `scratch_dir`, a folder: the maps of the result (12 bytes per
+  cell and day) are then kept in temporary files that go away by themselves, not in memory.
+  Without it they stay in memory, as before, with a warning above 4 GiB; `max_working_bytes`
+  sets a limit instead. The result is the same, bit by bit. See
+  [memory or temporary files](docs/OBJECTS.md#large-domains-memory-or-temporary-files).
 
 The compound and coupling results are descriptive: they test no significance and imply no causation.
 
@@ -61,6 +78,10 @@ The compound and coupling results are descriptive: they test no significance and
 
 ### Fixes
 
+- `LineageGraph.check_invariants` rejects a file whose `event_merged_into` is out of range or
+  forms a cycle, with an `InvariantError`; before, it could pass, fail with an `IndexError` or
+  never end. In `monitoring` it also rejects a branch without an event. `LineageGraph.members`
+  gives the same error for such merges.
 - `CouplingSpec` stores `min_phase_days` and `lag_window_days` as Python integers when it
   receives NumPy integers; the `spec_id` does not change.
 - **`detect` no longer modifies its input with older xarray.** With xarray versions before
@@ -70,6 +91,20 @@ The compound and coupling results are descriptive: they test no significance and
 - **`EventCatalog.check_against` no longer leaks memory with NumPy 2.2.0 to 2.3.0.** Those
   versions do not free 160 bytes for every date used as a dictionary key. The check now
   searches the dates in the time axis, and it uses less memory with every NumPy version.
+- **`build_lineage` is faster on long records.** The footprints of branches and events were
+  recomputed over all the cells found so far every 64 days. On five years of a large land
+  domain (17,906 cells) it went from 52 to 5 seconds. Results do not change.
+- **Objects and genealogy take less memory and time.** They go over the days in blocks and
+  evaluate the mask once (with Dask, it was evaluated several times). On 35 years of that domain,
+  after the change above, both together went from 66 seconds and 6.5 GiB to 33 seconds and
+  5.0 GiB, or 1.5 GiB with `scratch_dir`. Results do not change. With a Dask mask, `valid` of the
+  result is now computed with the rest, not every time it is read.
+- **`build_lineage` in `monitoring` is faster when many events merge.** To find the days without
+  data next to an event, it followed the merges of every patch of the day, once per event. On five
+  years of the North Pacific (33,540 sea cells, 11,089 events) it went from 99 to 16 seconds.
+  Results do not change.
+- `ObjectField.check_invariants` gives an `InvariantError`, not a `ValueError` of NumPy, when the
+  `label` map of a file holds a patch that its table does not have.
 - **Saving products: write NetCDF-4.** The [API reference](docs/API.md) now says to pass
   `engine="h5netcdf"` (or `"netcdf4"`). Without an engine, xarray may write NETCDF3 through
   SciPy, which has no `uint8` or `int64`, and `from_dataset` then rejects the file. This
@@ -87,12 +122,13 @@ The compound and coupling results are descriptive: they test no significance and
 ### Schema versions
 
 The four new products start at schema 0.1: `CompoundPhase`, `CouplingGraph`, `PairsTable` and
-`OverlapTable`. Two others rise, because 0.1.x does not know their new values:
+`OverlapTable`. These others rise, because 0.1.x does not know their new values:
 
 | Entity | Schema | What it may hold that 0.1.1 does not know |
 | --- | --- | --- |
-| `RecipeStep`, `SpatialRecipe` | 0.3 | `op="fill_holes"` with `max_cells`; `join_rule` on a track step |
-| `LinkPolicy` | 0.2 | fields `join_rule` and `min_duration_days` |
+| `RecipeStep`, `SpatialRecipe` | 0.3 | `op="fill_holes"` with `max_cells`; `join_rule` and `max_shift_km` on a track step |
+| `LinkPolicy` | 0.2 | fields `join_rule`, `min_duration_days` and `max_shift_km` |
+| `LineageGraph` | 0.3 | `shift_km` and `event_n_shifted_links`, only with `max_shift_km > 0` |
 
 xHW 0.1.x warns about the newer number and refuses a recipe that uses the new values. Every
 other entity keeps the version it had in 0.1.0, listed in [its table](#schema-versions-1).

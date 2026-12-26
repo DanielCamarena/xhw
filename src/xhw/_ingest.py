@@ -23,11 +23,11 @@ from ._objects import (
     OBJECT_DIM,
     TRACK_DIM,
     ObjectField,
+    TableParts,
     area_bounds,
     build_geometry,
     cell_weights,
     flat,
-    make_table,
     set_coordinate_vars,
     static_names,
     vertical_thickness,
@@ -195,8 +195,9 @@ def ingest_objects(labels: xr.DataArray, *, mask: XMask, kind: str, source: Sour
     for t in np.flatnonzero((raw > 0).any(axis=(1, 2))):
         _, inverse = np.unique(raw[t], return_inverse=True)
         daily[t] = _sequential(np.where(raw[t] > 0, inverse.reshape(raw[t].shape) + 1, 0)[None])[0]
-    table, clat, clon, (tt, yy, xx, gid) = make_table(
-        daily, weights, geometry["lat"], geometry["lon"])
+    parts = TableParts(weights, geometry)
+    tt, yy, xx, gid = parts.add(daily)
+    table, columns = parts.result()
     external = np.zeros(table.n, dtype=np.int64)
     external[gid] = raw[tt, yy, xx]
     ds = xr.Dataset({"valid": md["valid"].transpose(*order)})
@@ -227,7 +228,7 @@ def ingest_objects(labels: xr.DataArray, *, mask: XMask, kind: str, source: Sour
     ds["object_track"] = (OBJECT_DIM, obj_track)
     ds["object_area"] = (OBJECT_DIM, table.area, area_attrs)
     ds["object_cells"] = (OBJECT_DIM, table.cells.astype(np.int64))
-    set_coordinate_vars(ds, g, geometry, table, weights, clat, clon, (yy, xx, gid))
+    set_coordinate_vars(ds, g, geometry, columns)
     ds["object_external_id"] = (OBJECT_DIM, external)
     if summary is not None:
         m = summary["start"].size

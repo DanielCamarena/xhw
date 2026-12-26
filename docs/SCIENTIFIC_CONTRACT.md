@@ -137,7 +137,10 @@ relative to the smaller object. The default uses the smaller-object denominator
 with inclusive `>=`; zero threshold still needs positive shared cells. Gap links
 choose a single candidate under declared overlap and tie rules. `join_rule` states whether
 duration is measured after joining (`join_then_qualify`, default) or required of each run
-before joining (`qualify_then_join`, retrospective only). `fill_holes` fills valid cells that
+before joining (`qualify_then_join`, retrospective only). `max_shift_km` (off by default;
+surfaces, no gaps) also links a patch without a link to the next day to one without a link to
+the previous day when their nearest cell centres are at most that far apart (great circle), one
+to one, the nearest first; it records proximity, not displacement. `fill_holes` fills valid cells that
 a single patch encloses, up to `max_cells`, without joining patches; land, missing cells and
 the grid edge keep a hole open. A monitoring area
 percentile requires a separate frozen calibration: an ObjectField built by xHW that ends
@@ -158,7 +161,8 @@ remain the user's responsibility. A mask selected to a window after detection ke
 `detect` read, and a run cut at the window edge is an event censored at that edge.
 
 `build_lineage` uses daily patches as nodes, stores positive-overlap edges and the
-chosen gap bridges, and records which edges satisfy LinkPolicy. Splits terminate a
+chosen gap bridges and links by distance (`shared = 0`, with `shift_km`), and records which
+edges satisfy LinkPolicy. Splits terminate a
 parent branch and create child branches; merges terminate parents and create one
 branch. Dominance annotates inheritance without deleting secondary parents.
 Spacetime events are weakly connected components in retrospective mode. Monitoring
@@ -168,7 +172,8 @@ that edge of the window or when days without data next to that end could hide it
 continuation: from the day after the end (or before the start), a day is open if a cell of
 the event's footprint on the end day is not `valid` (in monitoring, with the objects of the
 events it absorbed through `merged_into`), and the walk continues until more than
-`max_gap_days` consecutive days are not open or the data end; `event_open_days_left/right`
+`max_gap_days` consecutive days are not open or the data end; cells within `max_shift_km` but
+outside that footprint are not examined; `event_open_days_left/right`
 hold the distance to the farthest open day reached (0: none reached; the censoring flags
 also report the window edges). The free ends of the branches
 (no parent or no child branch) follow the same rule, and an end fixed by a split or a merge
@@ -203,8 +208,13 @@ checks evaluate values. Baseline fitting requires a whole time series per spatia
 chunk and does not silently rechunk it. Detection uses bounded temporal halos; a time
 axis shorter than the halo is processed as one block, with the same result as without
 Dask.
-Catalog construction, object processing and lineage tables are eager: budget dense
-time-space masks, labels and tabular storage before processing large domains.
+Catalog construction is eager. Objects and genealogy evaluate the mask once and go over
+the days in blocks; what grows with the record is the maps of the result, 12 bytes per cell
+and day with tracks, kept in memory or, with `scratch_dir`, in temporary files. Neither the
+blocks nor the place of the maps changes a result
+([memory or temporary files](OBJECTS.md#large-domains-memory-or-temporary-files)). Compound
+phases, the coupling graph, `compare_objects` and `graph.maps` read whole maps: budget them
+before processing large domains.
 SSA limits spectral batches but still has method-specific temporary arrays. Dynamic
 baselines store several dense time-space fields, unlike the smaller fixed DOY fields.
 An expanding decomposition can require a fit per cutoff. Dask input alone does not

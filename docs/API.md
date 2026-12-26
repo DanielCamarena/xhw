@@ -105,10 +105,12 @@ rates = xhw.in_base_rates(prepared, variable="sst", grid=grid,
 ### build_objects
 
 ```python
-xhw.build_objects(mask: 'XMask', *, recipe: 'SpatialRecipe | None' = None, analysis_mode: 'str' = 'retrospective', calibration=None, provenance: 'Provenance | None' = None) -> 'ObjectField'
+xhw.build_objects(mask: 'XMask', *, recipe: 'SpatialRecipe | None' = None, analysis_mode: 'str' = 'retrospective', calibration=None, provenance: 'Provenance | None' = None, scratch_dir: 'str | PathLike | None' = None, max_working_bytes: 'int | None' = None) -> 'ObjectField'
 ```
 
-Execute an ordered SpatialRecipe on the selected XMask layer restricted to valid cells. Returns ObjectField with processed_mask/added/removed, daily labels/table when segmented, and tracker IDs only with an explicit track step. Default is exceedance → segment, without a duration rule or tracking. Eager; point support, unsupported geometry and unfrozen monitoring percentile calibration are rejected.
+Execute an ordered SpatialRecipe on the selected XMask layer restricted to valid cells. Returns ObjectField with processed_mask/added/removed, daily labels/table when segmented, and tracker IDs only with an explicit track step. Default is exceedance → segment, without a duration rule or tracking. Point support, unsupported geometry and unfrozen monitoring percentile calibration are rejected.
+
+The mask is evaluated once, in parts, when the function is called. The maps of the result take 12 bytes per cell and day (8 without tracks, 4 without patches), in memory or, with `scratch_dir`, in temporary files; `max_working_bytes` limits those kept in memory. See [memory or temporary files](OBJECTS.md#large-domains-memory-or-temporary-files).
 
 ```python
 objects = xhw.build_objects(mask, recipe=recipe, analysis_mode="retrospective")
@@ -119,10 +121,10 @@ objects.check_against(mask)
 ### build_lineage
 
 ```python
-xhw.build_lineage(objects: 'ObjectField', *, policy: 'LinkPolicy | None' = None, analysis_mode: 'str | None' = None, merge_rule: 'str' = 'new_event', field: 'xr.DataArray | None' = None, weighted: 'bool' = True, provenance: 'Provenance | None' = None) -> 'LineageGraph'
+xhw.build_lineage(objects: 'ObjectField', *, policy: 'LinkPolicy | None' = None, analysis_mode: 'str | None' = None, merge_rule: 'str' = 'new_event', field: 'xr.DataArray | None' = None, weighted: 'bool' = True, provenance: 'Provenance | None' = None, scratch_dir: 'str | PathLike | None' = None, max_working_bytes: 'int | None' = None) -> 'LineageGraph'
 ```
 
-Create daily-node transitions, branches and spacetime-event metrics from an ObjectField containing labels. policy defaults to the track step or any-positive-overlap policy. Every shared candidate remains in transitions; linked selects the policy-qualified edges. field is optional and must align to the object grid/time; weighted uses cell measures for spatial means. Eager. Returns LineageGraph; it is a complete-window analysis, not persistent incremental state.
+Create daily-node transitions, branches and spacetime-event metrics from an ObjectField containing labels. policy defaults to the track step or any-positive-overlap policy. Every shared candidate remains in transitions; linked selects the policy-qualified edges. field is optional and must align to the object grid/time; weighted uses cell measures for spatial means. Returns LineageGraph; it is a complete-window analysis, not persistent incremental state. It reads the maps of the objects where they are. If they were opened from a file with `chunks`, two are copied first (5 bytes per cell and day), to memory or to `scratch_dir`; `max_working_bytes` limits the copies in memory.
 
 ```python
 graph = xhw.build_lineage(objects, field=mask.intensity(), weighted=True)
@@ -172,10 +174,10 @@ comparison = xhw.compare_objects(objects, external)
 ### partition_merges
 
 ```python
-xhw.partition_merges(objects: 'ObjectField', mask: 'XMask', *, policy: 'LinkPolicy | None' = None, provenance: 'Provenance | None' = None) -> 'ObjectField'
+xhw.partition_merges(objects: 'ObjectField', mask: 'XMask', *, policy: 'LinkPolicy | None' = None, method: 'str' = 'nearest', metric: 'str' = 'index', provenance: 'Provenance | None' = None, scratch_dir: 'str | PathLike | None' = None, max_working_bytes: 'int | None' = None) -> 'ObjectField'
 ```
 
-Optionally partition merge geometry into branches using the mask and a declared LinkPolicy. Returns a new ObjectField, preserving the source field. This is a different geometry analysis from retaining all parents in genealogy. Requires compatible labels, mask identity and supported geometry; validation errors explain failures. Eager.
+Optionally partition merge geometry into branches using the mask and a declared LinkPolicy. Returns a new ObjectField, preserving the source field. This is a different geometry analysis from retaining all parents in genealogy. Requires compatible labels, mask identity and supported geometry; validation errors explain failures. Its maps are new ones: `scratch_dir` and `max_working_bytes` work as in `build_objects`. `method="nearest"` (default) gives each merged cell to the nearest parent cell in a straight line; `method="geodesic"` gives it to the parent whose overlap is nearest along paths inside the patch, so no piece of a part is reached across a gap. `metric="index"` (default) measures on the index grid; `metric="km"` (surfaces only) uses great-circle distances between cell centres. With either option, a cell at the same distance from several parents goes to the one with the lowest label.
 
 ```python
 partitioned = xhw.partition_merges(objects, mask)
@@ -739,10 +741,10 @@ to_json(self) -> 'str'
 ### RecipeStep
 
 ```python
-xhw.RecipeStep(*, op: "Literal['persist', 'open', 'close', 'segment', 'fill_holes', 'track']", footprint: 'Footprint | None' = None, min_area: 'MinArea | None' = None, min_duration_days: 'int | None' = None, max_gap_days: 'int | None' = None, join_rule: "Literal['qualify_then_join', 'join_then_qualify'] | None" = None, min_overlap: 'float | None' = None, link_measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction'] | None" = None, dominance_measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction', 'shared'] | None" = None, tie_rule: "Literal['lowest_id', 'largest_area'] | None" = None, branch_rule: "Literal['inherit', 'terminate_and_create'] | None" = None, max_cells: 'int | None' = None) -> None
+xhw.RecipeStep(*, op: "Literal['persist', 'open', 'close', 'segment', 'fill_holes', 'track']", footprint: 'Footprint | None' = None, min_area: 'MinArea | None' = None, min_duration_days: 'int | None' = None, max_gap_days: 'int | None' = None, join_rule: "Literal['qualify_then_join', 'join_then_qualify'] | None" = None, min_overlap: 'float | None' = None, link_measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction'] | None" = None, dominance_measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction', 'shared'] | None" = None, tie_rule: "Literal['lowest_id', 'largest_area'] | None" = None, branch_rule: "Literal['inherit', 'terminate_and_create'] | None" = None, max_cells: 'int | None' = None, max_shift_km: 'float | None' = None) -> None
 ```
 
-One validated recipe operation. Factories persist(), morph("open"/"close", footprint), segment(), fill_holes(), track(). fill_holes must directly follow segment; track must directly follow segment or its fill_holes and be last. On a track step, join_rule is the order of duration and gap: None is join_then_qualify; qualify_then_join joins only runs that last min_duration_days by themselves and, with a gap, is rejected in monitoring. rule(name) exposes an effective link/dominance/tie/branch/join default when stored value is None. Temporal persistence, morphology and tracker gap limits have separate meanings.
+One validated recipe operation. Factories persist(), morph("open"/"close", footprint), segment(), fill_holes(), track(). fill_holes must directly follow segment; track must directly follow segment or its fill_holes and be last. On a track step, join_rule is the order of duration and gap: None is join_then_qualify; qualify_then_join joins only runs that last min_duration_days by themselves and, with a gap, is rejected in monitoring. rule(name) exposes an effective link/dominance/tie/branch/join default when stored value is None. max_shift_km (track, surfaces, needs max_gap_days=0; off by default) also links, one to one, a patch that ends to a patch that starts the next day at most that many kilometres away; see [Links by distance](OBJECTS.md#links-by-distance). Temporal persistence, morphology and tracker gap limits have separate meanings.
 
 ```python
 tracking = xhw.RecipeStep.track(min_overlap=0.1, max_gap_days=0,
@@ -750,7 +752,7 @@ tracking = xhw.RecipeStep.track(min_overlap=0.1, max_gap_days=0,
 closing = xhw.RecipeStep.morph("close", xhw.Footprint.connected(1))
 ```
 
-Public fields: `op`, `footprint`, `min_area`, `min_duration_days`, `max_gap_days`, `join_rule`, `min_overlap`, `link_measure`, `dominance_measure`, `tie_rule`, `branch_rule`, `max_cells`.
+Public fields: `op`, `footprint`, `min_area`, `min_duration_days`, `max_gap_days`, `join_rule`, `min_overlap`, `link_measure`, `dominance_measure`, `tie_rule`, `branch_rule`, `max_cells`, `max_shift_km`.
 
 Inspection properties: `short_id`, `spec_id`.
 
@@ -766,7 +768,7 @@ rule(self, name: 'str') -> 'str'
 segment(*, footprint: 'Footprint | None' = None, min_area: 'MinArea | None' = None) -> 'RecipeStep'
 to_dict(self) -> 'dict[str, Any]'
 to_json(self) -> 'str'
-track(*, min_overlap: 'float' = 0.0, max_gap_days: 'int' = 0, min_duration_days: 'int' = 1, link_measure: 'str | None' = None, dominance_measure: 'str | None' = None, tie_rule: 'str | None' = None, branch_rule: 'str | None' = None, join_rule: 'str | None' = None) -> 'RecipeStep'
+track(*, min_overlap: 'float' = 0.0, max_gap_days: 'int' = 0, min_duration_days: 'int' = 1, link_measure: 'str | None' = None, dominance_measure: 'str | None' = None, tie_rule: 'str | None' = None, branch_rule: 'str | None' = None, join_rule: 'str | None' = None, max_shift_km: 'float' = 0.0) -> 'RecipeStep'
 ```
 
 ### SpatialRecipe
@@ -800,17 +802,17 @@ to_json(self) -> 'str'
 ### LinkPolicy
 
 ```python
-xhw.LinkPolicy(*, measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction']" = 'overlap_smaller', threshold: 'float' = 0.0, max_gap_days: 'int' = 0, dominance_measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction', 'shared']" = 'overlap_smaller', tie_rule: "Literal['lowest_id', 'largest_area']" = 'lowest_id', join_rule: "Literal['join_then_qualify', 'qualify_then_join']" = 'join_then_qualify', min_duration_days: 'int' = 1) -> None
+xhw.LinkPolicy(*, measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction']" = 'overlap_smaller', threshold: 'float' = 0.0, max_gap_days: 'int' = 0, dominance_measure: "Literal['overlap_smaller', 'iou', 'source_fraction', 'target_fraction', 'shared']" = 'overlap_smaller', tie_rule: "Literal['lowest_id', 'largest_area']" = 'lowest_id', join_rule: "Literal['join_then_qualify', 'qualify_then_join']" = 'join_then_qualify', min_duration_days: 'int' = 1, max_shift_km: 'float' = 0.0) -> None
 ```
 
-Genealogy overlap denominator, threshold, permitted empty object days, dominance and tie rules, and the order of duration and gap (join_rule; min_duration_days only with qualify_then_join, which with a gap is rejected in monitoring). Inclusive >= requires positive shared measure even at zero threshold. from_track() makes an explicit policy from the recipe step; changing policy can change graph components.
+Genealogy overlap denominator, threshold, permitted empty object days, dominance and tie rules, and the order of duration and gap (join_rule; min_duration_days only with qualify_then_join, which with a gap is rejected in monitoring). Inclusive >= requires positive shared measure even at zero threshold. max_shift_km > 0 (surfaces, max_gap_days=0) adds one-to-one links by distance between loose ends. from_track() makes an explicit policy from the recipe step; changing policy can change graph components.
 
 ```python
 policy = xhw.LinkPolicy.from_track(recipe.steps[-1])
 assert policy.measure == "overlap_smaller"
 ```
 
-Public fields: `measure`, `threshold`, `max_gap_days`, `dominance_measure`, `tie_rule`, `join_rule`, `min_duration_days`.
+Public fields: `measure`, `threshold`, `max_gap_days`, `dominance_measure`, `tie_rule`, `join_rule`, `min_duration_days`, `max_shift_km`.
 
 Inspection properties: `short_id`, `spec_id`.
 
@@ -896,7 +898,7 @@ Public fields: `definition`, `baseline`, `provenance`, `granularity`, `analysis_
 
 Inspection properties: `baseline_id`, `dataset`, `definition_id`, `phenomenon`.
 
-`schema_version` (also on `XMask`, `BaselineResult`, `ObjectField` and `LineageGraph`) is the current version for a built product and the file's version for a product read with `from_dataset`, which `to_dataset` writes back. A `LineageGraph` of schema 0.1 holds no open days and no `event_qualified`; from 0.2 it holds all of them. `XMask.from_dataset(..., input_end=...)` on a 0.1 file gives a 0.2 mask.
+`schema_version` (also on `XMask`, `BaselineResult`, `ObjectField` and `LineageGraph`) is the current version for a built product and the file's version for a product read with `from_dataset`, which `to_dataset` writes back. A `LineageGraph` of schema 0.1 holds no open days and no `event_qualified`; from 0.2 it holds all of them. From 0.3, a graph whose policy has `max_shift_km > 0` also holds `shift_km` (per transition) and `event_n_shifted_links` (per event). `XMask.from_dataset(..., input_end=...)` on a 0.1 file gives a 0.2 mask.
 
 Public methods (inherited serialization methods included):
 
@@ -914,7 +916,7 @@ to_dataset(self) -> 'xr.Dataset'
 xhw.ObjectField(_dataset: 'xr.Dataset', grid: 'GridSpec', recipe: 'SpatialRecipe | None', analysis_mode: 'str', provenance: 'Provenance', definition_id: 'str', baseline_id: 'str', source_mask_run_id: 'str', origin: 'str', final_after_days: 'int', source_layer: 'str', schema_version: 'str' = '0.2') -> None
 ```
 
-Processed geometry, original-layer deltas, daily patch labels/table and optional tracking. Inspect has_label/has_track, recipe, analysis_mode and origin. check_against(mask) verifies provenance and original evidence. Track duration filtering can leave short patch labels with zero track IDs. to_dataset/from_dataset retain serializable configuration and identities.
+Processed geometry, original-layer deltas, daily patch labels/table and optional tracking. Inspect has_label/has_track, recipe, analysis_mode and origin. check_against(mask) verifies provenance and original evidence. Track duration filtering can leave short patch labels with zero track IDs. to_dataset/from_dataset retain serializable configuration and identities. from_dataset reads the maps of a file opened without chunks; with chunks they stay in the file until they are used, so it must remain as it is.
 
 ```python
 objects.check_against(mask)
@@ -937,7 +939,7 @@ to_dataset(self) -> 'xr.Dataset'
 ### LineageGraph
 
 ```python
-xhw.LineageGraph(_dataset: 'xr.Dataset', grid: 'GridSpec', policy: 'LinkPolicy', analysis_mode: 'str', merge_rule: 'str', provenance: 'Provenance', definition_id: 'str', baseline_id: 'str', source_objects_run_id: 'str', source_mask_run_id: 'str', final_after_days: 'int', window_start: 'str', window_end: 'str', schema_version: 'str' = '0.2') -> None
+xhw.LineageGraph(_dataset: 'xr.Dataset', grid: 'GridSpec', policy: 'LinkPolicy', analysis_mode: 'str', merge_rule: 'str', provenance: 'Provenance', definition_id: 'str', baseline_id: 'str', source_objects_run_id: 'str', source_mask_run_id: 'str', final_after_days: 'int', window_start: 'str', window_end: 'str', schema_version: 'str' = '0.3') -> None
 ```
 
 Transitions, node types/flags, branch DAG, spacetime groups and physical metrics. members returns row indices; transitions returns Dataset; series/maps accept exactly one event/branch selector. maps requires the original ObjectField; optional field intensity survives in-memory graph inspection but field-dependent maps after serialization require attention to the listed signature. to_event_catalog exports the qualified graph rows (`event_qualified`) and rejects a qualified event shorter than the mask minimum that the window does not cut; do not silently requalify them. check_catalog validates a successful export.
@@ -957,7 +959,7 @@ Inspection properties: `dataset`.
 Public methods (inherited serialization methods included):
 
 ```python
-check_against(self, objects: 'ObjectField') -> 'None'
+check_against(self, objects: 'ObjectField', *, scratch_dir: 'str | PathLike | None' = None, max_working_bytes: 'int | None' = None) -> 'None'
 check_catalog(self, catalog) -> 'None'
 check_invariants(self) -> 'None'
 from_dataset(ds: 'xr.Dataset', *, copy: 'bool' = False) -> 'LineageGraph'

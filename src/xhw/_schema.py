@@ -43,7 +43,7 @@ SCHEMA_VERSIONS: dict[str, str] = {
     "SpatialRecipe": "0.3",
     "ObjectField": "0.2",
     "LinkPolicy": "0.2",
-    "LineageGraph": "0.2",
+    "LineageGraph": "0.3",
     "CompoundPhase": "0.1",
     "PairsTable": "0.1",
     "OverlapTable": "0.1",

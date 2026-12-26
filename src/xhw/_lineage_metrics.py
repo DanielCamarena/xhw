@@ -22,8 +22,9 @@ from __future__ import annotations
 
 import numpy as np
 
+from ._maps import Days, blocks
+
 EARTH_RADIUS = 6_371_000.0      # m, as in the object fixtures and the object tracking areas
-_CHUNK = 64                     # days per pass over the label field
 
 
 def great_circle(lat1, lon1, lat2, lon2) -> np.ndarray:
@@ -32,28 +33,6 @@ def great_circle(lat1, lon1, lat2, lon2) -> np.ndarray:
     dp, dl = p2 - p1, np.deg2rad(np.asarray(lon2) - np.asarray(lon1))
     h = np.sin(dp / 2) ** 2 + np.cos(p1) * np.cos(p2) * np.sin(dl / 2) ** 2
     return 2 * EARTH_RADIUS * np.arcsin(np.sqrt(np.clip(h, 0.0, 1.0)))
-
-
-def cell_passes(labels, table, pn, pg, values=None):
-    """Yield, per chunk of days, ``(group, cell, day, value, node)`` for every occupied cell of
-    every member node (cells are flat indices of the (z*y, x) view); a node in several groups
-    yields its cells once per group.
-    """
-    T, _, nx = labels.shape
-    order = np.argsort(pn, kind="stable")
-    counts = np.bincount(pn, minlength=table.n)
-    starts = np.concatenate(([0], np.cumsum(counts)))[:-1]
-    groups = pg[order].astype(np.int64)
-    for t0 in range(0, T, _CHUNK):
-        tt, yy, xx = np.nonzero(labels[t0:t0 + _CHUNK])
-        tt = tt + t0
-        gid = table.base[tt] + labels[tt, yy, xx] - 1
-        cell = yy.astype(np.int64) * nx + xx
-        rep = counts[gid]
-        offs = np.arange(int(rep.sum())) - np.repeat(np.cumsum(rep) - rep, rep)
-        group = groups[np.repeat(starts[gid], rep) + offs]
-        val = None if values is None else np.repeat(values[tt, yy, xx], rep)
-        yield group, np.repeat(cell, rep), np.repeat(tt, rep), val, np.repeat(gid, rep)
 
 
 def _depth_order(parent: np.ndarray) -> np.ndarray:
@@ -73,68 +52,117 @@ def _depth_order(parent: np.ndarray) -> np.ndarray:
     return np.argsort(-depth, kind="stable")
 
 
-def footprint_metrics(labels, weights, table, pn, pg, k, *, parent=None, columns=None,
+def _distinct(keys: np.ndarray) -> np.ndarray:
+    """Sorted distinct values of `keys`, which is sorted in place. It sorts: the hashing of
+    ``np.unique`` in recent NumPy versions is slower on these keys."""
+    keys.sort(kind="stable")
+    first = np.ones(keys.size, bool)
+    np.not_equal(keys[1:], keys[:-1], out=first[1:])
+    return keys if first.all() else keys[first]
+
+
+class _Union:
+    """Union of the cells of each group, which arrive in passes: a set of keys
+    ``group * number of cells + cell``.
+
+    A pass waits until those waiting are together half as large as the merged set, so a long
+    record does not go over the whole set again in every pass. When they are merged, the groups
+    that have ended are measured and their cells leave the set."""
+
+    def __init__(self, weight: np.ndarray, last: np.ndarray) -> None:
+        self.weight = weight                              # of the cells
+        self.size = np.zeros(last.size, np.int64)         # of the groups (real sums, if any)
+        self._last = last                                 # last day of each group
+        self._merged, self._waiting, self._n_waiting = np.zeros(0, np.int64), [], 0
+
+    def add(self, group: np.ndarray, cell: np.ndarray, end: int) -> None:
+        """Add the cells of one more pass; the next ones start on the day `end`."""
+        if group.size:
+            self._waiting.append(_distinct(group * self.weight.size + cell))
+            self._n_waiting += self._waiting[-1].size
+            if 2 * self._n_waiting >= self._merged.size:
+                self.close(end)
+
+    def keys(self) -> np.ndarray:
+        """The keys in the set, strictly increasing."""
+        if self._waiting:
+            parts = [self._merged, *self._waiting]
+            self._merged, self._waiting, self._n_waiting = None, [], 0
+            keys = np.concatenate(parts)
+            del parts                               # only one copy while sorting
+            self._merged = _distinct(keys)
+        return self._merged
+
+    def close(self, end: int) -> None:
+        """Measure the groups whose last day is before `end` and drop their cells."""
+        keys, n = self.keys(), self.weight.size
+        ended = self._last[keys // n] < end
+        if ended.any():
+            done = keys[ended]
+            self.size = self.size + np.bincount(done // n, weights=self.weight[done % n],
+                                                minlength=self.size.size)
+            self._merged = keys[~ended]
+
+
+def footprint_metrics(labels, weights, table, group, k, *, parent=None, columns=None,
                       column_weight=None, depth=None) -> dict:
     """Footprint (union of cells, in the cell measure) of each group; in volumes also the
     horizontal footprint (union of columns) and the depth range of the occupied cells.
 
-    `pn`, `pg` give each node once (its own group). `parent` (0-based, -1 for none) is the
-    group each group was merged into (monitoring): the footprint of a group is then the union
-    of its own cells and of the footprints of the groups merged into it, propagated up the
-    merge forest so that a node is never expanded once per absorbing group (each set has at
-    most the spatial cells of the grid).
-    """
-    flat_w = weights.ravel()
-    ncell = flat_w.size
-    ncol = int(columns.max()) + 1 if columns is not None and columns.size else 1
-    keys = np.zeros(0, np.int64)
-    ckeys = np.zeros(0, np.int64)
+    `group` is the group of each node. The cells of a group are held until its last day.
+    `parent` (0-based, -1 for none) is the group each group was merged into (monitoring): the
+    footprint of a group is then the union of its own cells and of the footprints of the groups
+    merged into it, propagated up the merge forest so that a node is never expanded once per
+    absorbing group (each set has at most the spatial cells of the grid), and all of them are
+    held until the end."""
+    nx = labels.shape[2]
+    merges = parent is not None and bool((np.asarray(parent) >= 0).any())
+    last = np.full(k, labels.shape[0] if merges else 0)
+    if not merges:
+        np.maximum.at(last, group, table.day)
+    unions = {"footprint": _Union(weights.ravel(), last)}
+    if columns is not None:
+        unions["footprint_horizontal"] = _Union(column_weight, last)
     dmin, dmax = np.full(k, np.inf), np.full(k, -np.inf)
-    for group, cell, _, _, _ in cell_passes(labels, table, pn, pg):
-        keys = np.union1d(keys, group * ncell + cell)
+    for a, b in blocks(labels.shape):
+        part = labels[a:b]
+        tt, yy, xx = np.nonzero(part)
+        own = group[table.base[a + tt] + part[tt, yy, xx] - 1].astype(np.int64)
+        cell = yy * nx + xx
+        unions["footprint"].add(own, cell, b)
         if columns is not None:
-            ckeys = np.union1d(ckeys, group * ncol + columns[cell])
-        if depth is not None and group.size:
-            np.minimum.at(dmin, group, depth[cell])
-            np.maximum.at(dmax, group, depth[cell])
-    if parent is None or not (np.asarray(parent) >= 0).any():
-        out = {"footprint": np.bincount(keys // ncell, weights=flat_w[keys % ncell],
-                                        minlength=k)}
-        if columns is not None:
-            out["footprint_horizontal"] = np.bincount(ckeys // ncol,
-                                                      weights=column_weight[ckeys % ncol],
-                                                      minlength=k)
-    else:
+            unions["footprint_horizontal"].add(own, columns[cell], b)
+        if depth is not None and own.size:
+            np.minimum.at(dmin, own, depth[cell])
+            np.maximum.at(dmax, own, depth[cell])
+    if merges:
         parent = np.asarray(parent)
-        own = np.split(keys % ncell, np.searchsorted(keys // ncell, np.arange(1, k)))
-        cown = (np.split(ckeys % ncol, np.searchsorted(ckeys // ncol, np.arange(1, k)))
-                if columns is not None else None)
-        pending: dict[int, list] = {}
-        cpending: dict[int, list] = {}
-        foot, cfoot = np.zeros(k), np.zeros(k)
+        out, held, pending = {}, {}, {}
+        for name, union in unions.items():
+            keys, n = union.keys(), union.weight.size
+            out[name], pending[name] = np.zeros(k), {}
+            held[name] = np.split(keys % n, np.searchsorted(keys // n, np.arange(1, k)))
         for g in _depth_order(parent).tolist():
-            cells = np.unique(np.concatenate([own[g], *pending.pop(g, [])]))
-            foot[g] = float(flat_w[cells].sum())
-            if columns is not None:
-                cols = np.unique(np.concatenate([cown[g], *cpending.pop(g, [])]))
-                cfoot[g] = float(column_weight[cols].sum())
             p = int(parent[g])
+            for name, union in unions.items():
+                cells = np.unique(np.concatenate([held[name][g], *pending[name].pop(g, [])]))
+                out[name][g] = float(union.weight[cells].sum())
+                if p >= 0:
+                    pending[name].setdefault(p, []).append(cells)
             if p >= 0:
-                pending.setdefault(p, []).append(cells)
-                if columns is not None:
-                    cpending.setdefault(p, []).append(cols)
                 dmin[p] = min(dmin[p], dmin[g])
                 dmax[p] = max(dmax[p], dmax[g])
-        out = {"footprint": foot}
-        if columns is not None:
-            out["footprint_horizontal"] = cfoot
+    else:
+        for union in unions.values():
+            union.close(labels.shape[0])
+        out = {name: union.size for name, union in unions.items()}
     if depth is not None:
         out["depth_min"] = np.where(np.isfinite(dmin), dmin, np.nan)
         out["depth_max"] = np.where(np.isfinite(dmax), dmax, np.nan)
     return out
 
 
-def node_intensity(labels, weights, table, values, weighted: bool) -> dict:
+def node_intensity(labels, weights, table, values: Days, weighted: bool) -> dict:
     """Intensity of every node: maximum, spatial mean (weighted by the cell measure or not) and
     cumulative (sum of value x cell measure, one day). Cells with a missing value are skipped.
     """
@@ -144,18 +172,20 @@ def node_intensity(labels, weights, table, values, weighted: bool) -> dict:
     nx = labels.shape[2]
     flat_w = weights.ravel()
     total = np.zeros(n)
-    for t0 in range(0, labels.shape[0], _CHUNK):
-        tt, yy, xx = np.nonzero(labels[t0:t0 + _CHUNK])
-        tt = tt + t0
-        gid = table.base[tt] + labels[tt, yy, xx] - 1
-        v = values[tt, yy, xx].astype(float)
+    for a, field in values.blocks():
+        b = a + field.shape[0]
+        part, nodes = labels[a:b], slice(table.base[a], table.base[b])
+        tt, yy, xx = np.nonzero(part)
+        v = field[tt, yy, xx].astype(float)
+        del field                                   # free it before the next one is read
         ok = np.isfinite(v)
-        gid, v, w = gid[ok], v[ok], flat_w[(yy * nx + xx)[ok]]
-        np.fmax.at(out["max"], gid, v)
-        out["cumulative"] += np.bincount(gid, weights=v * w, minlength=n)
-        out["weight"] += np.bincount(gid, weights=w, minlength=n)
-        out["count"] += np.bincount(gid, minlength=n)
-        total += np.bincount(gid, minlength=n, weights=v)
+        gid = (table.base[a + tt] - nodes.start + part[tt, yy, xx] - 1)[ok]
+        v, w, size = v[ok], flat_w[(yy * nx + xx)[ok]], nodes.stop - nodes.start
+        np.fmax.at(out["max"][nodes], gid, v)
+        out["cumulative"][nodes] = np.bincount(gid, weights=v * w, minlength=size)
+        out["weight"][nodes] = np.bincount(gid, weights=w, minlength=size)
+        out["count"][nodes] = np.bincount(gid, minlength=size)
+        total[nodes] = np.bincount(gid, minlength=size, weights=v)
     if weighted:
         out["mean"] = np.where(out["weight"] > 0, out["cumulative"]
                                / np.where(out["weight"] > 0, out["weight"], 1), np.nan)

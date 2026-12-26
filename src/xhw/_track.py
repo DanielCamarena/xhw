@@ -11,6 +11,12 @@ may reappear up to ``g`` empty days later and still be the same object, if the r
 object overlaps the last footprint it had; each reappearing object is bridged to one
 candidate, the one with the largest ``dominance_measure`` (ties: ``tie_rule``).
 
+With ``max_shift_km = R`` (surfaces, without object gaps) an object with no link to the next
+day and an object with no link to the previous day are linked when their nearest cell centres
+are at most R kilometres apart (great circle), one to one, the nearest pair first (equal
+distance: the lowest numbers). Two objects that share a cell never use this rule: only
+``min_overlap`` decides them. It states that they are near, not that one is the other displaced.
+
 ``retrospective``: the connected components of the link graph are the tracks (a merge gives A
 and B the same identity from their first day: later data rewrite the past). ``monitoring``:
 identities are assigned forward in time and never rewritten. With ``branch_rule="inherit"``
@@ -24,13 +30,19 @@ lineage graph records their genealogy.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from heapq import heappop, heappush
 
 import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 
 from ._errors import NotSupportedError
+from ._morph import EARTH_RADIUS_KM
 from ._schema import require
+
+_TIE = 1e-9         # relative difference below which two distances are the same
+_SAME_KM = 1e-9     # a micrometre: rounding of one place written as -180 and 180 degrees
 
 
 @dataclass(frozen=True)
@@ -55,7 +67,8 @@ class Links:
     dst: np.ndarray     # later object
     ratio: np.ndarray   # value of the link measure (default: shared / area of the smaller)
     gap: np.ndarray     # empty days between the two (0 = consecutive days)
-    shared: np.ndarray  # shared cell measure
+    shared: np.ndarray  # shared cell measure (0 only on a link by distance)
+    shift: np.ndarray   # km between the nearest cells of a link by distance (0 on the others)
 
 
 def measure(name: str, shared, area_src, area_dst):
@@ -109,14 +122,106 @@ def qualify_days(join_rule: str, min_duration_days: int) -> int:
     return int(min_duration_days) if join_rule == "qualify_then_join" else 1
 
 
-def check_join_rule(join_rule: str, max_gap_days: int, mode: str) -> None:
-    """``qualify_then_join`` across gaps needs to know how long each run lasts, which on the day
-    an object reappears is still unknown; monitoring never rewrites an identity."""
+def check_join_rule(join_rule: str, max_gap_days: int, mode: str,
+                    max_shift_km: float = 0.0) -> None:
+    """``qualify_then_join`` across gaps or by distance needs to know how long each run lasts,
+    which on the day an object (re)appears is still unknown; monitoring never rewrites an
+    identity."""
+    require(join_rule != "qualify_then_join" or max_shift_km == 0 or mode == "retrospective",
+            "join_rule='qualify_then_join' with max_shift_km > 0 is not available in monitoring: "
+            "when an object appears it is not known yet whether its run will last the minimum "
+            "duration, and monitoring does not rewrite identities; use max_shift_km=0, "
+            "join_rule='join_then_qualify' or analysis_mode='retrospective'", NotSupportedError)
     require(join_rule != "qualify_then_join" or max_gap_days == 0 or mode == "retrospective",
             "join_rule='qualify_then_join' with max_gap_days > 0 is not available in monitoring: "
             "when an object reappears it is not known yet whether the new run will last the "
             "minimum duration, and monitoring does not rewrite identities; use max_gap_days=0, "
             "join_rule='join_then_qualify' or analysis_mode='retrospective'", NotSupportedError)
+
+
+def check_shift(max_shift_km: float, support: str) -> None:
+    """The link by distance is defined on surfaces."""
+    require(max_shift_km == 0 or support == "surface",
+            "max_shift_km needs a surface (a line has no horizontal coordinates and a volume "
+            "would mix depth with horizontal distance)", NotSupportedError)
+
+
+def shift_points(labels: np.ndarray, lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+    """Cell centres of the flat view on the unit sphere, for the links by distance."""
+    p, q = np.deg2rad(lat).ravel(), np.deg2rad(lon).ravel()
+    across = np.where(np.abs(np.ravel(lat)) == 90, 0.0, np.cos(p))   # a pole is one point
+    xyz = np.stack([across * np.cos(q), across * np.sin(q), np.sin(p)], axis=-1)
+    used = labels.max(axis=0).ravel() > 0
+    require(bool(np.isfinite(xyz[used]).all()),
+            "max_shift_km needs the latitude and longitude of every cell of a patch; some are "
+            "missing or not finite")
+    return xyz
+
+
+def _shift_pairs(la: np.ndarray, lb: np.ndarray, a_labels: np.ndarray, b_labels: np.ndarray,
+                 xyz: np.ndarray, max_shift_km: float):
+    """One-to-one pairs ``(label of la, label of lb, km)`` among the candidate labels of two
+    consecutive days: nearest cells at most `max_shift_km` apart, the nearest pair first."""
+    la, lb = la.ravel(), lb.ravel()
+    is_a = np.zeros(int(la.max()) + 1, bool)
+    is_b = np.zeros(int(lb.max()) + 1, bool)
+    is_a[a_labels], is_b[b_labels] = True, True
+    both = is_a[la] & is_b[lb]                      # pairs that share a cell: not candidates
+    names = is_b.size                               # a pair as one number: a * names + b
+    touching = np.unique(la[both].astype(np.int64) * names + lb[both])
+    cells_a, cells_b = np.flatnonzero(is_a[la]), np.flatnonzero(is_b[lb])
+    cells_a = cells_a[np.argsort(la[cells_a], kind="stable")]
+    groups = np.split(cells_a, np.flatnonzero(np.diff(la[cells_a])) + 1)
+    owner_b, points_b = lb[cells_b], xyz[cells_b]
+    tree_b = cKDTree(points_b)
+    # the chord only selects candidates (with a margin); the arc decides
+    limit = max_shift_km * (1 + _TIE)
+    reach = 2 * np.sin(min(limit / EARTH_RADIUS_KM, np.pi) / 2) + 1e-9
+    found = [(np.zeros(0), np.zeros(0, np.int64))]
+    for cells in groups:
+        a, points = int(la[cells[0]]), xyz[cells]
+        centre = points.mean(axis=0)
+        radius = np.linalg.norm(points - centre, axis=1).max()
+        around = np.array(tree_b.query_ball_point(centre, radius + reach), dtype=np.int64)
+        if not around.size:
+            continue
+        chord, k = cKDTree(points).query(points_b[around], distance_upper_bound=reach)
+        hit = np.isfinite(chord)
+        around, k = around[hit], k[hit]
+        p, q = points[k], points_b[around]
+        km = EARTH_RADIUS_KM * np.arctan2(np.linalg.norm(np.cross(p, q), axis=1),
+                                          (p * q).sum(axis=1))
+        order = np.lexsort((km, owner_b[around]))
+        b, first = np.unique(owner_b[around][order], return_index=True)
+        d, pair = km[order][first], a * names + b.astype(np.int64)
+        keep = (d <= limit) & ~np.isin(pair, touching)
+        found.append((d[keep], pair[keep]))
+    dist, pairs = (np.concatenate(x) for x in zip(*found))
+    order = np.lexsort((pairs, dist))
+    dist, pairs = dist[order], pairs[order]
+    free_a, free_b, out = np.ones(is_a.size, bool), np.ones(names, bool), []
+
+    def free(start, stop):
+        """The pairs of dist[start:stop] with both patches still free."""
+        part = pairs[start:stop]
+        return start + np.flatnonzero(free_a[part // names] & free_b[part % names])
+
+    tied, j, block = [], 0, 1 << 16      # pairs within the tolerance, lowest numbers first
+    for start in range(0, dist.size, block):
+        for i in free(start, start + block).tolist():
+            # the nearest free pair, or the lowest numbers among those at the same distance:
+            # when that pair is not the i-th one, the i-th may still be free, so look again
+            while free_a[pairs[i] // names] and free_b[pairs[i] % names]:
+                last = np.searchsorted(dist, dist[i] * (1 + _TIE) + _SAME_KM, side="right")
+                for m in free(max(i, j), last).tolist():
+                    heappush(tied, (int(pairs[m]), float(dist[m])))
+                j = max(j, last)
+                pair, d = heappop(tied)
+                a, b = divmod(pair, names)
+                if free_a[a] and free_b[b]:
+                    free_a[a] = free_b[b] = False
+                    out.append((a, b, d))
+    return out
 
 
 def run_days(day: np.ndarray, src: np.ndarray, dst: np.ndarray) -> np.ndarray:
@@ -137,10 +242,13 @@ def run_days(day: np.ndarray, src: np.ndarray, dst: np.ndarray) -> np.ndarray:
 def build_links(labels: np.ndarray, weights: np.ndarray, table: Table, *, min_overlap: float,
                 max_gap_days: int, link_measure: str = "overlap_smaller",
                 dominance_measure: str = "overlap_smaller", tie_rule: str = "lowest_id",
-                qualify_days: int = 1) -> Links:
+                qualify_days: int = 1, max_shift_km: float = 0.0,
+                xyz: np.ndarray | None = None) -> Links:
     """Consecutive-day links plus, if `max_gap_days` > 0, the links across empty days. With
     `qualify_days` > 1 (``join_rule="qualify_then_join"``) a gap is bridged only between two
-    objects whose own gap-free runs last at least that many days."""
+    objects whose own gap-free runs last at least that many days, and the same holds for the
+    links by distance (`max_shift_km` > 0, which needs the cell centres `xyz` of
+    `shift_points`). Gaps and links by distance are not combined."""
     days = labels.shape[0]
     counts = np.diff(table.base)
     src, dst, ratio, gap, shared = [], [], [], [], []
@@ -151,6 +259,28 @@ def build_links(labels: np.ndarray, weights: np.ndarray, table: Table, *, min_ov
             gap.append(np.zeros(ga.size, int))
     s_all = np.concatenate(src) if src else np.zeros(0, dtype=np.int64)
     d_all = np.concatenate(dst) if dst else np.zeros(0, dtype=np.int64)
+    n_overlap = s_all.size
+    shift: list[float] = []
+    if max_shift_km > 0:
+        ends, starts = np.ones(table.n, bool), np.ones(table.n, bool)
+        ends[s_all], starts[d_all] = False, False
+        if qualify_days > 1:
+            whole = run_days(table.day, s_all, d_all) >= qualify_days
+            ends, starts = ends & whole, starts & whole
+        moved = []
+        for t in range(days - 1):
+            a, b = table.base[t], table.base[t + 1]
+            la = np.flatnonzero(ends[a:b]) + 1
+            lb = np.flatnonzero(starts[b:table.base[t + 2]]) + 1
+            if la.size and lb.size:
+                moved += [(a + i - 1, b + j - 1, km) for i, j, km in _shift_pairs(
+                    labels[t], labels[t + 1], la, lb, xyz, max_shift_km)]
+        if moved:
+            shift = [m[2] for m in moved]
+            none = np.zeros(len(moved))
+            src.append(np.array([m[0] for m in moved], np.int64))
+            dst.append(np.array([m[1] for m in moved], np.int64))
+            ratio.append(none), gap.append(none.astype(int)), shared.append(none)
     if max_gap_days > 0:
         forward_linked = np.zeros(table.n, bool)
         backward_linked = np.zeros(table.n, bool)
@@ -185,8 +315,11 @@ def build_links(labels: np.ndarray, weights: np.ndarray, table: Table, *, min_ov
                     shared.append(sh[i:i + 1])
     if not src:
         z = np.zeros(0, dtype=np.int64)
-        return Links(z, z, np.zeros(0), z, np.zeros(0))
-    return Links(*(np.concatenate(x) for x in (src, dst, ratio, gap, shared)))
+        return Links(z, z, np.zeros(0), z, np.zeros(0), np.zeros(0))
+    columns = [np.concatenate(x) for x in (src, dst, ratio, gap, shared)]
+    distance = np.zeros(columns[0].size)
+    distance[n_overlap:n_overlap + len(shift)] = shift
+    return Links(*columns, distance)
 
 
 def retrospective_tracks(table: Table, links: Links, cells_per_day: int) -> np.ndarray:

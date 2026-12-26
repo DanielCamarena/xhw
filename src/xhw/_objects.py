@@ -12,20 +12,24 @@ and cells that are not valid never enter a patch.
 Lines (x), surfaces (y, x) and volumes (z, y, x) on structured grids are supported; the
 neighbours are those of the index grid, so curvilinear (2-D latitude and longitude) and static
 sigma grids (3-D thickness and depth) need nothing more than their weights and coordinates. In
-a volume the cell measure is the cell volume (genealogy, from ``area x thickness`` or a volume
-measure) and the tables add the depth of the centroid; on a line it is a length and the tables
-hold the along-line coordinate of the centroid. Tracking works on the flattened view (time,
-z*y, x): two cells overlap when they are the same cell on two days.
+a volume the cell measure is the cell volume (m3, from ``area x thickness`` or a volume measure)
+and the tables add the depth of the centroid; on a line it is a length and the tables hold the
+along-line coordinate of the centroid. Tracking works on the flattened view (time, z*y, x): two
+cells overlap when they are the same cell on two days.
 
 Result variables (dimensions ``(time, *spatial_dims)`` unless stated): ``processed_mask``,
 ``added``, ``removed``, ``valid``; ``label`` (daily patches, 0 = background, present if the
 recipe segments); ``track_id`` (present if it tracks); tables along ``object`` (one row per
-daily patch) and ``track`` (one row per tracked object). Everything is eager.
+daily patch) and ``track`` (one row per tracked object). The maps are
+computed by blocks of days, once, and are NumPy arrays in memory or in temporary files (see
+`_maps`).
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from os import PathLike
 
 import numpy as np
 import xarray as xr
@@ -33,6 +37,7 @@ import xarray as xr
 from . import _morph, _track
 from ._detect import persist_array
 from ._errors import InvariantError, NotSupportedError, SchemaError, XHWDataQualityWarning, warn
+from ._maps import blocks, open_store, pieces
 from ._mask import (
     MISSING_DATA,
     NEVER,
@@ -62,6 +67,7 @@ _TRACK_VARS = ("track_number", "track_start", "track_end", "track_duration_days"
                "track_active_days", "track_bridged_days", "track_area_max", "track_area_mean",
                "track_area_days", "track_n_multi_overlap_days", "track_left_censored",
                "track_right_censored", "track_qualified", "track_parent", "track_merged_into")
+_MAP_VARS = ("label", "track_id", "valid", "processed_mask", "added", "removed")
 _FIELD_ATTRS = ("Conventions", "xhw_schema", "xhw_schema_version", "xhw_grid", "xhw_recipe",
                 "xhw_provenance", "definition_id", "baseline_id", "source_mask_run_id",
                 "analysis_mode", "origin", "final_after_days", "window_start", "window_end",
@@ -149,6 +155,47 @@ def make_table(labels: np.ndarray, weights: np.ndarray, lat: np.ndarray, lon: np
     return table, clat, clon, (tt, yy, xx, gid)
 
 
+class TableParts:
+    """The object table of a label field and the coordinates of its objects, made one block of
+    days after another. `weights` and `geometry` are those of the flat view (see `flat` and
+    `build_geometry`); without `geometry` there are no coordinates."""
+
+    def __init__(self, weights: np.ndarray, geometry: dict | None = None) -> None:
+        self._weights, self._geometry = weights, geometry or {}
+        self._tables: list[_track.Table] = []
+        self._columns: list[dict[str, np.ndarray]] = []
+
+    def add(self, labels: np.ndarray):
+        """Add the objects of the next days. Returns ``(day, row, column, object)`` of every cell
+        of a patch, days and objects numbered within `labels`."""
+        weights, geometry = self._weights, self._geometry
+        table, lat, lon, cells = make_table(labels, weights, geometry.get("lat"),
+                                            geometry.get("lon"))
+        columns = {} if lat is None else {"lat": lat, "lon": lon}
+        _, yy, xx, gid = cells
+        for name in ("along", "depth"):
+            if name in geometry:
+                at = geometry[name][xx] if name == "along" else geometry[name][yy, xx]
+                columns[name] = (np.bincount(gid, weights=weights[yy, xx] * at, minlength=table.n)
+                                 / np.maximum(table.area, np.finfo(float).tiny))
+        self._tables.append(table)
+        self._columns.append(columns)
+        return cells
+
+    def result(self) -> tuple[_track.Table, dict[str, np.ndarray]]:
+        """The table of all the days and the coordinates of its objects by name."""
+        tables = self._tables
+        first_day = np.cumsum([0, *(t.base.size - 1 for t in tables)])
+        joined = {name: np.concatenate([getattr(t, name) for t in tables])
+                  for name in ("label", "area", "cells", "first_cell")}
+        table = _track.Table(
+            day=np.concatenate([t.day + a for t, a in zip(tables, first_day)]),
+            base=np.concatenate(([0], np.cumsum(np.concatenate([np.diff(t.base)
+                                                                for t in tables])))), **joined)
+        return table, {name: np.concatenate([c[name] for c in self._columns])
+                       for name in self._columns[0]}
+
+
 #: attributes of ``object_area`` that bound the inputs of the areas
 AREA_BOUNDS = ("inputs_end", "baseline_available_from")
 #: version of the rules that computed them (attribute ``bounds_version``): bounds of an earlier
@@ -213,11 +260,9 @@ def _calibration_areas(calibration, unit: str) -> np.ndarray:
     return np.asarray(calibration, dtype=float).ravel()
 
 
-def _cut(spec: MinArea, table: _track.Table, domain_weight: float, unit: str,
-         sample: np.ndarray | None) -> float:
+def _cut(spec: MinArea, domain_weight: float, unit: str, sample: np.ndarray | None) -> float:
     """Minimum area (in cell-measure units) of a patch; the patches below it are discarded.
-    `sample` is the frozen calibration sample of a percentile (None: the patches of this run).
-    """
+    `sample` holds the areas a percentile refers to (0 if there are none)."""
     if spec.kind == "none":
         return 0.0
     if spec.kind == "cells":            # compared with the cell count, not the measure
@@ -233,10 +278,7 @@ def _cut(spec: MinArea, table: _track.Table, domain_weight: float, unit: str,
         return spec.value * 1e6
     if spec.kind == "absolute_km3":
         return spec.value * 1e9
-    sample = table.area if sample is None else sample
     if sample.size == 0:
-        warn("min_area percentile: no patches in the reference sample; nothing is "
-                      "discarded", XHWDataQualityWarning, stacklevel=3)
         return 0.0
     cut = float(np.percentile(sample, spec.value))
     return max(cut, spec.floor_km2 * 1e6) if spec.floor_km2 is not None else cut
@@ -292,7 +334,10 @@ class ObjectField:
 
     @classmethod
     def from_dataset(cls, ds: xr.Dataset, *, copy: bool = False) -> ObjectField:
-        """Read a dataset produced by `to_dataset` (schema policy and ids are enforced)."""
+        """Read a dataset produced by `to_dataset` (schema policy and ids are enforced).
+
+        The maps of a dataset opened from a file are read now. With ``chunks`` they stay in the
+        file until they are used: it must then remain as it is."""
         require(isinstance(ds, xr.Dataset), "expected an xarray.Dataset")
         check_entity(ds, "ObjectField")
         for name in _FIELD_ATTRS[3:]:
@@ -382,7 +427,9 @@ class ObjectField:
         require(not self.has_track or self.has_label, "track_id needs label")
         if self.recipe is not None and self.recipe.has_track:
             step = self.recipe.steps[-1]
-            _track.check_join_rule(step.rule("join_rule"), step.max_gap_days, self.analysis_mode)
+            _track.check_join_rule(step.rule("join_rule"), step.max_gap_days, self.analysis_mode,
+                                   step.max_shift_km or 0.0)
+            _track.check_shift(step.max_shift_km or 0.0, g.support)
         if self.has_label:
             for name in _OBJECT_VARS + _SUPPORT_OBJECT_VARS[g.support]:
                 require(name in ds.data_vars and ds[name].dims == (OBJECT_DIM,),
@@ -396,55 +443,76 @@ class ObjectField:
             check_serializable_attrs(f"variable {name!r}", var.attrs)
 
     def check_invariants(self) -> None:
-        """Value rules of the field, the tables and their consistency (one pass over the data)."""
+        """Value rules of the field, the tables and their consistency (one pass over the maps, by
+        blocks of days)."""
         ds, g = self._dataset, self.grid
         T = ds.sizes[g.time_dim]
-        problems: list[str] = []
+        rules: dict[str, bool] = {}     # in the order they are first checked, broken or not
 
         def check(ok, message):
-            if not bool(np.all(ok)):
-                problems.append(message)
+            rules[message] = bool(np.all(ok)) and rules.get(message, True)
 
-        v = {n: np.asarray(ds[n].transpose(g.time_dim, *g.spatial_dims).values)
-             for n in ("processed_mask", "added", "removed", "valid")}
-        check(~v["processed_mask"] | v["valid"], "processed cells outside the valid cells")
-        check(~(v["added"] & v["removed"]), "a cell is both added and removed")
-        check(~v["added"] | v["processed_mask"], "added cells not in the processed mask")
-        check(~v["removed"] | ~v["processed_mask"], "removed cells in the processed mask")
+        largest, cells = self._check_cells(ds, g, T, check)
         if self.has_label:
-            self._check_objects(ds, g, T, v, check)
+            self._check_objects(ds, g, T, largest, cells, check)
         if self.has_track:
-            self._check_tracks(ds, g, T, v, check)
-        if problems:
-            raise InvariantError("; ".join(dict.fromkeys(problems)))
+            self._check_tracks(ds, g, T, check)
+        if not all(rules.values()):
+            raise InvariantError("; ".join(message for message, ok in rules.items() if not ok))
 
-    def _check_objects(self, ds, g, T, v, check):
-        label = np.asarray(ds["label"].transpose(g.time_dim, *g.spatial_dims).values)
-        check(label >= 0, "negative labels")
-        check((label == 0) | v["valid"], "patches on invalid cells")
+    def _check_cells(self, ds, g, T, check):
+        """The rules of every cell. Returns the largest label of each day and the number of cells
+        of each row of the object table."""
+        last = self.recipe.steps[-1].op if self.recipe is not None else None
+        largest, cells = np.zeros(T, np.int64), np.zeros(0, np.int64)
+        if self.has_label:
+            day = np.searchsorted(ds[g.time_dim].values, ds["object_time"].values)
+            base = np.concatenate(([0], np.cumsum(np.bincount(day, minlength=T))))
+            cells = np.zeros(day.size, np.int64)
+        if self.has_track:
+            qualified = np.concatenate(([False], ds["track_qualified"].values))
+
+        def piece(days, v):
+            processed = v["processed_mask"]
+            check(~processed | v["valid"], "processed cells outside the valid cells")
+            check(~(v["added"] & v["removed"]), "a cell is both added and removed")
+            check(~v["added"] | processed, "added cells not in the processed mask")
+            check(~v["removed"] | ~processed, "removed cells in the processed mask")
+            if not self.has_label:
+                return
+            label, patch = v["label"], v["label"] > 0
+            check(label >= 0, "negative labels")
+            check((label == 0) | v["valid"], "patches on invalid cells")
+            largest[days] = np.maximum(largest[days], label.reshape(label.shape[0], -1).max(axis=1))
+            row = base[days.start + np.nonzero(patch)[0]] + label[patch] - 1
+            known = row < cells.size
+            check(known, "object_cells != cells of the label field")
+            cells[:] += np.bincount(row[known], minlength=cells.size)
+            if last in ("segment", "fill_holes"):
+                check(patch == processed, "processed_mask != patches")
+            if self.has_track:
+                check((v["track_id"] == 0) | patch, "tracked cells without a patch")
+                if last in (None, "track"):
+                    check(processed == qualified[v["track_id"]],
+                          "processed_mask != cells of qualified tracks")
+
+        for (days, *_), v in pieces({name: ds[name].variable for name in _MAP_VARS if name in ds}):
+            piece(days, v)
+        return largest, cells
+
+    def _check_objects(self, ds, g, T, largest, cells, check):
         day = np.searchsorted(ds[g.time_dim].values, ds["object_time"].values)
         number = np.asarray(ds["object_label"].values)
         counts = np.bincount(day, minlength=T)
         check(np.bincount(day, weights=(number > 0), minlength=T) == counts,
               "object labels must be >= 1")
-        check(label.reshape(T, -1).max(axis=1) == counts,
-              "labels of a day are not 1..n_t (object table disagrees)")
+        check(largest == counts, "labels of a day are not 1..n_t (object table disagrees)")
         order = np.lexsort((number, day))
         check(order == np.arange(order.size), "object table not ordered by (day, label)")
-        cells = np.bincount(
-            (np.concatenate(([0], np.cumsum(counts)))[np.nonzero(label)[0]]
-             + label[label > 0] - 1), minlength=number.size)
         check(cells == ds["object_cells"].values, "object_cells != cells of the label field")
         check(np.asarray(ds["object_area"].values) > 0, "non-positive object areas")
-        if self.recipe is not None and self.recipe.steps[-1].op in (
-                "segment", "fill_holes", "track"):
-            if not self.has_track:
-                check((label > 0) == v["processed_mask"], "processed_mask != patches")
 
-    def _check_tracks(self, ds, g, T, v, check):
-        track = np.asarray(ds["track_id"].transpose(g.time_dim, *g.spatial_dims).values)
-        label = np.asarray(ds["label"].transpose(g.time_dim, *g.spatial_dims).values)
-        check((track == 0) | (label > 0), "tracked cells without a patch")
+    def _check_tracks(self, ds, g, T, check):
         number = np.asarray(ds["track_number"].values)
         k = number.size
         check(number == np.arange(1, k + 1), "track numbers must be 1..k")
@@ -481,34 +549,31 @@ class ObjectField:
             check(qualified == (duration >= minimum), "track_qualified != duration >= minimum")
         if self.analysis_mode == "retrospective":
             check(qualified, "retrospective objects hold qualified tracks only")
-        lut = np.concatenate(([False], qualified))
-        expect = lut[track] if self.recipe is None or self.recipe.steps[-1].op == "track" else None
-        if expect is not None:
-            check(v["processed_mask"] == expect, "processed_mask != cells of qualified tracks")
         check(np.asarray(ds["track_parent"].values) >= 0, "negative track_parent")
 
     def check_against(self, mask: XMask) -> None:
         """Compare with the source mask: ids, grid and ``processed == (source + added) -
-        removed`` (computes the mask's data). A full rebuild comparison is `build_objects` +
-        equality.
+        removed`` (computes the mask's data once, in parts). A full rebuild comparison is
+        `build_objects` + equality.
         """
         require(mask.definition_id == self.definition_id, "definition_id differs from the mask")
         require(mask.baseline_id == self.baseline_id, "baseline_id differs from the mask")
         require(mask.provenance.run_id == self.source_mask_run_id, "source mask run id differs")
         require(mask.grid == self.grid, "grid differs from the mask")
-        g, ds = self.grid, self._dataset
-        order = (g.time_dim, *g.spatial_dims)
-        md = mask.dataset
-        valid = np.asarray(md["valid"].transpose(*order).values)
-        require(bool((np.asarray(ds["valid"].transpose(*order).values) == valid).all()),
-                "valid differs from the mask")
-        source = np.asarray(md[self.source_layer].transpose(*order).values) & valid
-        added = np.asarray(ds["added"].transpose(*order).values)
-        removed = np.asarray(ds["removed"].transpose(*order).values)
-        processed = np.asarray(ds["processed_mask"].transpose(*order).values)
-        if not bool((processed == ((source | added) & ~removed)).all()):
+        ds, md = self._dataset, mask.dataset
+        order = (self.grid.time_dim, *self.grid.spatial_dims)
+        maps = {"mask_valid": md["valid"], "source": md[self.source_layer],
+                **{name: ds[name] for name in ("valid", "added", "removed", "processed_mask")}}
+        same = balanced = clean = True
+        for _, v in pieces({name: x.transpose(*order).variable for name, x in maps.items()}):
+            source = v["source"] & v["mask_valid"]
+            same &= bool((v["valid"] == v["mask_valid"]).all())
+            balanced &= bool((v["processed_mask"] == ((source | v["added"]) & ~v["removed"])).all())
+            clean &= not bool(((v["added"] & source) | (v["removed"] & ~source)).any())
+        require(same, "valid differs from the mask")
+        if not balanced:
             raise InvariantError("processed_mask != (source | added) & ~removed")
-        if not bool(((added & source) | (removed & ~source)).sum() == 0):
+        if not clean:
             raise InvariantError("added cells in the source or removed cells outside it")
 
 
@@ -541,12 +606,193 @@ def _check_steps(recipe: SpatialRecipe, g, mode: str) -> None:
                     "fill_holes works on surfaces, after a segment step with a connectivity "
                     "footprint (4 or 8 neighbours)", NotSupportedError)
         elif step.op == "track":
-            _track.check_join_rule(step.rule("join_rule"), step.max_gap_days, mode)
+            _track.check_join_rule(step.rule("join_rule"), step.max_gap_days, mode,
+                                   step.max_shift_km or 0.0)
+            _track.check_shift(step.max_shift_km or 0.0, g.support)
+    _morph.check_support(g)
+
+
+class NewMaps:
+    """The maps of an ObjectField while it is built, in the flat view (see `flat`): 12 bytes per
+    cell and day with tracks, 8 without them and 4 without patches.
+
+    Until `assemble` writes the final ones, `added` holds the source cells and `removed` the days
+    that a `persist` step may bridge, so that no other array of their size is needed."""
+
+    def __init__(self, mask: XMask, recipe: SpatialRecipe, scratch_dir, max_working_bytes) -> None:
+        g, md = mask.grid, mask.dataset
+        self.order = (g.time_dim, *g.spatial_dims)
+        self.shape = tuple(md.sizes[d] for d in self.order)
+        days, *rows, nx = self.shape
+        shape = (days, math.prod(rows), nx)
+        each = 4 + 4 * recipe.has_segment + 4 * recipe.has_track
+        store = open_store(math.prod(shape) * each, scratch_dir, max_working_bytes)
+        self.valid, self.added, self.removed, self.processed = (
+            store.new(shape, bool) for _ in range(4))
+        self.label = store.new(shape, np.int32) if recipe.has_segment else None
+        self.track_id = store.new(shape, np.int32) if recipe.has_track else None
+
+    def read(self, mask: XMask, layer: str, *, bridge: bool = False) -> None:
+        """Evaluate the mask, once: the valid cells, the source cells (`layer`) and, with
+        `bridge`, the missing days that count as days without an exceedance."""
+        md = mask.dataset
+        layers = {"valid": md["valid"], "source": md[layer]}
+        if bridge:
+            layers["reason"] = md["invalid_reason"]
+        valid, added, removed = (x.reshape(self.shape)
+                                 for x in (self.valid, self.added, self.removed))
+        for cut, v in pieces({name: x.transpose(*self.order).variable
+                              for name, x in layers.items()}):
+            valid[cut] = v["valid"]
+            added[cut] = v["source"] & v["valid"]
+            if bridge:
+                removed[cut] = v["valid"] | (v["reason"] == MISSING_DATA)
+
+
+class _Steps:
+    """The steps of a recipe on one block of days after another.
+
+    Every step looks at one day at a time except `persist`, which is given
+    ``min_duration_days + max_gap_days`` more days at each side (the halo of `detect`), and a
+    percentile minimum area without a calibration sample, which takes a pass of its own."""
+
+    def __init__(self, mask: XMask, recipe: SpatialRecipe, weights: np.ndarray, unit: str,
+                 domain_weight: float, mode: str, calibration) -> None:
+        g, md = mask.grid, mask.dataset
+        self._steps, self._definition, self._periodic = recipe.steps, mask.definition, g.periodic_x
+        self._weights, self._unit, self._domain_weight = weights, unit, domain_weight
+        self.bridges = (mask.definition.missing_policy == "as_non_exceedance"
+                        and any(step.op == "persist" for step in recipe.steps))
+        lat, lon = _morph.axes(md, g)
+        volume, line, thickness = _morph.is_volume(g), _morph.is_line(g), vertical_thickness(md, g)
+        self._shape = ((md.sizes[g.time_dim], 1, md.sizes[g.spatial_dims[0]]) if line else
+                       tuple(md.sizes[d] for d in (g.time_dim, *g.spatial_dims)))
+        self._offsets = [
+            _morph.build_offsets(step.footprint, lat, lon, self._periodic, volume, line, thickness)
+            if step.op in ("open", "close", "segment") else None for step in recipe.steps]
+        self._cuts: dict[int, float | None] = {}     # minimum area by step; None: to be found
+        self._tally: dict[int, tuple] = {}           # patches, those kept, the largest one
+        self.used = None            # the calibration sample used, if any (its bounds are recorded)
+        for i, step in enumerate(recipe.steps):
+            if step.op != "segment":
+                continue
+            sample = None
+            if step.min_area.kind == "percentile":
+                require(calibration is not None or mode == "retrospective",
+                        "a percentile minimum area in monitoring mode needs a frozen "
+                        "`calibration` sample (it cannot use later days)")
+                _cut(step.min_area, domain_weight, unit, np.zeros(0))    # its unit is checked now
+                if calibration is None:
+                    self._cuts[i] = None
+                    continue
+                sample, self.used = _calibration_areas(calibration, unit), calibration
+            self._set_cut(i, sample)
+
+    def _set_cut(self, i: int, sample) -> None:
+        self._cuts[i] = _cut(self._steps[i].min_area, self._domain_weight, self._unit, sample)
+        self._tally[i] = (0, 0, 0.0) if sample is None or sample.size else None
+
+    def start(self, maps: NewMaps) -> None:
+        """Take the evaluated mask and find the minimum areas that depend on it."""
+        self._valid, self._source = maps.valid.reshape(self._shape), maps.added.reshape(self._shape)
+        self._eligible = maps.removed.reshape(self._shape) if self.bridges else self._valid
+        for i in [i for i, cut in self._cuts.items() if cut is None]:
+            areas = []
+            for a, b in blocks(maps.valid.shape):
+                labels, counts = self._patches(i, self.run(a, b, i)[0])
+                areas.append(make_table(labels, self._weights, None, None, counts)[0].area)
+            self._set_cut(i, np.concatenate(areas))
+
+    def _patches(self, i: int, field: np.ndarray):
+        """Daily patches of `field` under the neighbourhood of the segment step `i`, in the flat
+        view, and their number each day."""
+        labels, counts = _morph.label_field(field, self._steps[i].footprint, self._offsets[i],
+                                            self._periodic)
+        return flat(labels), counts
+
+    def _segment(self, i: int, field: np.ndarray, counted: slice | None) -> np.ndarray:
+        """The patches that reach the minimum area; those of the days `counted` are tallied."""
+        labels, counts = self._patches(i, field)
+        if not self._cuts[i] > 0.0:
+            return labels
+        table = make_table(labels, self._weights, None, None, counts)[0]
+        size = table.cells if self._steps[i].min_area.kind == "cells" else table.area
+        keep = size >= self._cuts[i]
+        if counted is not None:
+            own = slice(table.base[counted.start], table.base[counted.stop])
+            n, kept, largest = self._tally[i]
+            self._tally[i] = (n + size[own].size, kept + int(keep[own].sum()),
+                              max(largest, size[own].max(initial=0)))
+        return _apply_cut(labels, table, keep)
+
+    def run(self, a: int, b: int, before: int | None = None):
+        """``(field, labels)`` of the days ``[a, b)`` after the recipe, or before its step
+        `before`; the labels are those of the flat view, None without a segment step."""
+        steps = self._steps[:before]
+        spans = [(a, b)]                    # days that each step gives, from the last one back
+        for step in reversed(steps):
+            lo, hi = spans[0]
+            if step.op == "persist":
+                halo = sum(self._persistence(step))
+                lo, hi = max(0, lo - halo), min(self._shape[0], hi + halo)
+            spans.insert(0, (lo, hi))
+        field, labels, segment = self._source[slice(*spans[0])], None, None
+        for i, (step, (lo, hi), (first, end)) in enumerate(zip(steps, spans, spans[1:])):
+            valid = self._valid[lo:hi]
+            if step.op == "persist":
+                days, gap = self._persistence(step)
+                member, _ = persist_array(field, self._eligible[lo:hi], min_days=days, max_gap=gap,
+                                          rule=step.join_rule or self._definition.join_rule)
+                field, labels = (member & valid)[first - lo:end - lo], None
+            elif step.op in ("open", "close"):
+                field = _morph.morphology(step.op, field, valid, self._offsets[i], self._periodic)
+                labels = None
+            elif step.op == "segment":
+                labels = self._segment(i, field, slice(a - lo, b - lo) if before is None else None)
+                field, segment = (labels > 0).reshape(field.shape), i
+            elif step.op == "fill_holes":
+                labels = _morph.fill_holes(labels, valid, steps[segment].footprint.connectivity,
+                                           step.max_cells, self._periodic)
+                field = labels > 0
+        if labels is None and segment is not None:
+            # a step after the last segment changed the field: its patches are the components of
+            # the final field under that segment's neighbourhood (the area cut was already applied)
+            labels = self._patches(segment, field)[0]
+        return field, labels
+
+    def _persistence(self, step) -> tuple[int, int]:
+        # ``int``: an unsigned NumPy integer would wrap in the halo
+        return (int(step.min_duration_days or self._definition.min_duration_days),
+                int(step.max_gap_days if step.max_gap_days is not None
+                    else self._definition.max_gap_days))
+
+    def messages(self) -> list[str]:
+        """Warnings about the minimum areas, once every block has run."""
+        out = []
+        for i, tally in sorted(self._tally.items()):
+            spec, cut = self._steps[i].min_area, self._cuts[i]
+            unit = "cells" if spec.kind == "cells" else self._unit
+            if tally is None:
+                out.append("min_area percentile: no patches in the reference sample; nothing is "
+                           "discarded")
+                continue
+            n, kept, largest = tally
+            if n and not kept:
+                out.append(f"min_area: the cut ({cut:.6g} {unit}) is larger than every patch "
+                           f"(largest {largest:.6g}); no patch survives")
+            elif n and n - kept > _DISCARD_WARNING * n:
+                out.append(
+                    f"min_area ({spec.kind} {spec.value:g}) discards {n - kept} of {n} patches "
+                    f"({100.0 * (1 - kept / n):.0f} %): the cut ({cut:.6g} {unit}) may not suit "
+                    "the size of this domain; check `MinArea` (a cell count, a percentile or a "
+                    "smaller fraction scale better to large domains)")
+        return out
 
 
 def build_objects(mask: XMask, *, recipe: SpatialRecipe | None = None,
                   analysis_mode: str = "retrospective", calibration=None,
-                  provenance: Provenance | None = None) -> ObjectField:
+                  provenance: Provenance | None = None, scratch_dir: str | PathLike | None = None,
+                  max_working_bytes: int | None = None) -> ObjectField:
     """Run `recipe` (default: ``SpatialRecipe.default()``) on `mask` and return the ObjectField.
 
     ``retrospective``: tracks are the connected components of the overlap graph and a percentile
@@ -559,7 +805,15 @@ def build_objects(mask: XMask, *, recipe: SpatialRecipe | None = None,
     period without area filter) whose inputs, as recorded in ``object_area``, end before the
     window. In retrospective mode it may also be an array of patch areas in the
     cell-measure units, and it replaces the patches of the run; an array has no dates, so
-    monitoring rejects it. Computes the mask's data (objects are eager).
+    monitoring rejects it.
+
+    The mask is evaluated once, in parts, and the maps of the result are arrays: 12 bytes per
+    cell and day (8 without a track step, 4 without a segment step). They are kept in memory
+    unless `scratch_dir` names an existing folder: then they go to uncompressed temporary files
+    there, which are deleted when nothing uses the result any more (save it to keep it), and it
+    is an error if they do not fit. In memory, more than 4 GiB of maps give a warning before
+    starting; with `max_working_bytes` there is no warning and maps that take more are a
+    ``MemoryError``. The result is the same in every case.
     """
     require(isinstance(mask, XMask), "mask must be an XMask")
     recipe = recipe if recipe is not None else SpatialRecipe.default()
@@ -569,13 +823,6 @@ def build_objects(mask: XMask, *, recipe: SpatialRecipe | None = None,
     require(g.time_axes == "single", "objects of forecast masks are not supported yet",
             NotSupportedError)
     _check_steps(recipe, g, analysis_mode)
-    lat, lon = _morph.axes(md, g)
-    periodic, volume, line = g.periodic_x, _morph.is_volume(g), _morph.is_line(g)
-    order = (g.time_dim, *g.spatial_dims)
-    times = md[g.time_dim].values
-    nz = md.sizes[g.spatial_dims[0]] if volume else 1
-    cells_lat, cells_lon = (None, None) if line else _morph.cell_coords(lat, lon, nz)
-    geometry = _geometry(md, g, cells_lat, cells_lon)
     if analysis_mode == "monitoring":
         check_monitoring_inputs(mask)
         if calibration is not None:                  # a frozen sample must precede the window
@@ -584,104 +831,42 @@ def build_objects(mask: XMask, *, recipe: SpatialRecipe | None = None,
                     "run over the reference period): an array of areas has no dates, so it "
                     "cannot be checked against the window; for a fixed cut use MinArea "
                     "'cells', 'absolute_km2' or 'domain_fraction'")
-            check_calibration(calibration, times[0])
+            check_calibration(calibration, md[g.time_dim].values[0])
+    maps = NewMaps(mask, recipe, scratch_dir, max_working_bytes)    # before computing anything
+    geometry = build_geometry(md, g)[2]
     weights, unit = cell_weights(md, g)
-    flat_weights = weights.reshape(-1, weights.shape[-1])
-    thickness = vertical_thickness(md, g)
     domain = np.asarray(md[g.domain_mask].transpose(*g.spatial_dims).values, dtype=bool)
     domain_weight = float(weights[domain].sum())
-    lift = (lambda a: a[:, None, :]) if line else (lambda a: a)    # a line is one row
-    valid = lift(np.asarray(md["valid"].transpose(*order).values))
-    field = lift(np.asarray(md[recipe.input_layer].transpose(*order).values)) & valid
-    source = field.copy()
-    definition = mask.definition
-    eligible = valid | ((lift(np.asarray(md["invalid_reason"].transpose(*order).values))
-                         == MISSING_DATA) & (definition.missing_policy == "as_non_exceedance"))
-    labels = None
-    used = None                 # the calibration sample used, if any (its bounds are recorded)
-    for step in recipe.steps:
-        if step.op == "persist":
-            membership, _ = persist_array(
-                field, eligible,
-                min_days=step.min_duration_days or definition.min_duration_days,
-                max_gap=(step.max_gap_days if step.max_gap_days is not None
-                         else definition.max_gap_days),
-                rule=step.join_rule or definition.join_rule)
-            field, labels = membership & valid, None
-        elif step.op in ("open", "close"):
-            offsets = _morph.build_offsets(step.footprint, lat, lon, periodic, volume, line,
-                                           thickness)
-            field, labels = _morph.morphology(step.op, field, valid, offsets, periodic), None
-        elif step.op == "segment":
-            offsets = _morph.build_offsets(step.footprint, lat, lon, periodic, volume, line,
-                                           thickness)
-            labels, counts = _morph.label_field(field, step.footprint, offsets, periodic)
-            labels = flat(labels)
-            table = make_table(labels, flat_weights, None, None, counts)[0]
-            sample = None
-            if step.min_area.kind == "percentile":
-                if calibration is not None:
-                    sample = _calibration_areas(calibration, unit)
-                    used = calibration
-                else:
-                    require(analysis_mode == "retrospective",
-                            "a percentile minimum area in monitoring mode needs a frozen "
-                            "`calibration` sample (it cannot use later days)")
-            cut = _cut(step.min_area, table, domain_weight, unit, sample)
-            if cut > 0.0:
-                size = table.cells if step.min_area.kind == "cells" else table.area
-                cut_unit = "cells" if step.min_area.kind == "cells" else unit
-                keep = size >= cut
-                if table.n and not keep.any():
-                    warn(
-                        f"min_area: the cut ({cut:.6g} {cut_unit}) is larger than every patch "
-                        f"(largest {size.max():.6g}); no patch survives",
-                        XHWDataQualityWarning, stacklevel=2)
-                elif table.n and (table.n - int(keep.sum())) > _DISCARD_WARNING * table.n:
-                    warn(
-                        f"min_area ({step.min_area.kind} {step.min_area.value:g}) discards "
-                        f"{table.n - int(keep.sum())} of {table.n} patches "
-                        f"({100.0 * (1 - keep.mean()):.0f} %): the cut ({cut:.6g} {cut_unit}) may "
-                        "not suit the size of this domain; check `MinArea` (a cell count, a "
-                        "percentile or a smaller fraction scale better to large domains)",
-                        XHWDataQualityWarning, stacklevel=2)
-                labels = _apply_cut(labels, table, keep)
-            field = (labels > 0).reshape(field.shape)
-            last_segment = step
-        elif step.op == "fill_holes":
-            labels = _morph.fill_holes(labels, valid, last_segment.footprint.connectivity,
-                                       step.max_cells, periodic)
-            field = labels > 0
-    if labels is None and recipe.has_segment:
-        # a step after the last segment changed the field: its patches are the components of
-        # the final field under that segment's neighbourhood (the area cut was already applied)
-        offsets = _morph.build_offsets(last_segment.footprint, lat, lon, periodic, volume, line,
-                                       thickness)
-        labels = flat(_morph.label_field(field, last_segment.footprint, offsets, periodic)[0])
-    return _assemble(mask, recipe, analysis_mode, provenance, source, field, labels,
-                     flat_weights, unit, geometry, times, order,
-                     bounds=area_bounds(mask, used))
+    weights = weights.reshape(-1, weights.shape[-1])
+    steps = _Steps(mask, recipe, weights, unit, domain_weight, analysis_mode, calibration)
+    maps.read(mask, recipe.input_layer, bridge=steps.bridges)
+    steps.start(maps)
+    parts = TableParts(weights, geometry)
+    for a, b in blocks(maps.valid.shape):
+        field, labels = steps.run(a, b)
+        maps.processed[a:b] = flat(field)
+        if labels is not None:
+            maps.label[a:b] = labels
+            parts.add(labels)
+    for message in steps.messages():
+        warn(message, XHWDataQualityWarning, stacklevel=2)
+    return assemble(mask, recipe, analysis_mode, provenance, maps, parts, weights, unit, geometry,
+                    bounds=area_bounds(mask, steps.used))
 
 
-def set_coordinate_vars(ds, g, geometry, table, weights, clat, clon, cells) -> None:
-    """Centroid variables of the object table of a line, a surface or a volume."""
-    yy, xx, gid = cells
-    tiny = np.finfo(float).tiny
+def set_coordinate_vars(ds, g, geometry: dict, columns: dict) -> None:
+    """Coordinate variables of the objects of a line, a surface or a volume (`TableParts`)."""
     if g.support == "line":
-        ds["object_along"] = (OBJECT_DIM, np.bincount(
-            gid, weights=weights[yy, xx] * geometry["along"][xx], minlength=table.n)
-            / np.maximum(table.area, tiny),
-            {"units": geometry["along_units"],
-             "long_name": "length-weighted mean along-line coordinate of the object"})
+        ds["object_along"] = (OBJECT_DIM, columns["along"], {
+            "units": geometry["along_units"],
+            "long_name": "length-weighted mean along-line coordinate of the object"})
     else:
-        ds["object_lat"] = (OBJECT_DIM, clat, {"units": "degrees_north"})
-        ds["object_lon"] = (OBJECT_DIM, clon, {"units": "degrees_east"})
+        ds["object_lat"] = (OBJECT_DIM, columns["lat"], {"units": "degrees_north"})
+        ds["object_lon"] = (OBJECT_DIM, columns["lon"], {"units": "degrees_east"})
     if g.support == "volume":
-        ds["object_depth"] = (OBJECT_DIM, np.bincount(
-            gid, weights=weights[yy, xx] * geometry["depth"][yy, xx], minlength=table.n)
-            / np.maximum(table.area, tiny),
-            {"units": geometry["depth_units"],
-             "long_name": "volume-weighted mean depth of the object"})
+        ds["object_depth"] = (OBJECT_DIM, columns["depth"], {
+            "units": geometry["depth_units"],
+            "long_name": "volume-weighted mean depth of the object"})
 
 
 def vertical_thickness(md, g) -> np.ndarray | None:
@@ -755,60 +940,71 @@ def _geometry(md, g, cells_lat, cells_lon) -> dict:
     return out
 
 
-def _assemble(mask, recipe, mode, provenance, source, field, labels, weights, unit, geometry,
-              times, order, bounds: dict[str, str] | None = None) -> ObjectField:
-    """`labels` and `weights` are the flat view (time, z*y, x), see `flat`."""
+def assemble(mask: XMask, recipe: SpatialRecipe, mode: str, provenance: Provenance | None,
+             maps: NewMaps, parts: TableParts, weights, unit: str, geometry: dict,
+             bounds: dict[str, str] | None = None) -> ObjectField:
+    """The ObjectField of `maps` whose patches are ready: `label` is written, its table is in
+    `parts` and `processed` holds the final field of a recipe without tracks. It links the
+    patches into tracks and goes over the maps once more to write what depends on them."""
     g, md = mask.grid, mask.dataset
-    T, (ny, nx) = times.size, weights.shape
-    shape = (T, *(md.sizes[d] for d in g.spatial_dims))
-    source, processed = source.reshape(shape), field.reshape(shape)
-    ds = xr.Dataset({"valid": md["valid"].transpose(*order)})
+    times, T, order, shape = md[g.time_dim].values, maps.shape[0], maps.order, maps.shape
+    if recipe.has_segment:
+        table, columns = parts.result()
+        obj_track = np.zeros(table.n, dtype=np.int32)
+        summary = parent = merged = qualified = None
+    if recipe.has_track:
+        step, labels = recipe.steps[-1], maps.label
+        reach = step.max_shift_km or 0.0
+        links = _track.build_links(
+            labels, weights, table, min_overlap=step.min_overlap, max_gap_days=step.max_gap_days,
+            link_measure=step.rule("link_measure"),
+            dominance_measure=step.rule("dominance_measure"), tie_rule=step.rule("tie_rule"),
+            qualify_days=_track.qualify_days(step.rule("join_rule"), step.min_duration_days),
+            max_shift_km=reach, xyz=(_track.shift_points(labels, geometry["lat"], geometry["lon"])
+                                     if reach else None))
+        if mode == "monitoring":
+            obj_track, parent_all, merged_all = _track.monitoring_tracks(
+                table, links, dominance_measure=step.rule("dominance_measure"),
+                tie_rule=step.rule("tie_rule"), branch_rule=step.rule("branch_rule"))
+        else:
+            obj_track = _track.retrospective_tracks(table, links, weights.size)
+        flagged = _track.multi_overlap(table, links)
+        summary = _track.track_summary(table, obj_track, flagged, T, step.min_duration_days)
+        k = summary["start"].size
+        qualified = summary["duration"] >= step.min_duration_days
+        if mode == "monitoring":
+            parent, merged = parent_all[1:], merged_all[1:]
+        else:    # unqualified tracks are dropped and the rest renumbered 1..k'
+            lut = np.zeros(k + 1, dtype=np.int32)
+            lut[1:][qualified] = np.arange(1, int(qualified.sum()) + 1, dtype=np.int32)
+            obj_track = lut[obj_track]
+            summary = {name: values[qualified] for name, values in summary.items()}
+            parent = merged = np.zeros(int(qualified.sum()), dtype=np.int32)
+            qualified = np.ones(int(qualified.sum()), dtype=bool)
+        track_of = np.concatenate(([0], obj_track)).astype(np.int32)      # row 0: not in a patch
+        in_event = np.concatenate(([False], qualified))
+    for a, b in blocks(maps.valid.shape):
+        if recipe.has_track:
+            row = maps.label[a:b] + table.base[a:b, None, None]
+            row[maps.label[a:b] == 0] = 0
+            maps.track_id[a:b] = track_of[row]
+            maps.processed[a:b] = in_event[maps.track_id[a:b]]
+        source, now = maps.added[a:b], maps.processed[a:b]
+        maps.removed[a:b] = source & ~now
+        maps.added[a:b] = now & ~source
+
+    ds = xr.Dataset({"valid": md["valid"].transpose(*order).copy(
+        deep=False, data=maps.valid.reshape(shape))})
     roles = (g.coords.lat, g.coords.lon, g.coords.depth, g.coords.along)
     ds = ds.assign_coords({name: md[name] for name in roles if name is not None})
-    written = written_names(g, labels=labels is not None,
-                            tracks=labels is not None and recipe.has_track)
+    written = written_names(g, labels=recipe.has_segment, tracks=recipe.has_track)
     for name in static_names(g, written):
         if name is not None and name in md.data_vars:
             ds[name] = md[name]
-    if labels is not None:
-        table, clat, clon, (tt, yy, xx, gid) = make_table(
-            labels, weights, geometry["lat"], geometry["lon"])
-        obj_track = np.zeros(table.n, dtype=np.int32)
-        summary = parent = merged = qualified = None
-        if recipe.has_track:
-            step = recipe.steps[-1]
-            links = _track.build_links(
-                labels, weights, table, min_overlap=step.min_overlap,
-                max_gap_days=step.max_gap_days, link_measure=step.rule("link_measure"),
-                dominance_measure=step.rule("dominance_measure"), tie_rule=step.rule("tie_rule"),
-                qualify_days=_track.qualify_days(step.rule("join_rule"), step.min_duration_days))
-            if mode == "monitoring":
-                obj_track, parent_all, merged_all = _track.monitoring_tracks(
-                    table, links, dominance_measure=step.rule("dominance_measure"),
-                    tie_rule=step.rule("tie_rule"), branch_rule=step.rule("branch_rule"))
-            else:
-                obj_track = _track.retrospective_tracks(table, links, ny * nx)
-            flagged = _track.multi_overlap(table, links)
-            summary = _track.track_summary(table, obj_track, flagged, T, step.min_duration_days)
-            k = summary["start"].size
-            qualified = summary["duration"] >= step.min_duration_days
-            if mode == "monitoring":
-                parent, merged = parent_all[1:], merged_all[1:]
-            else:    # unqualified tracks are dropped and the rest renumbered 1..k'
-                lut = np.zeros(k + 1, dtype=np.int32)
-                lut[1:][qualified] = np.arange(1, int(qualified.sum()) + 1, dtype=np.int32)
-                obj_track = lut[obj_track]
-                summary = {name: values[qualified] for name, values in summary.items()}
-                parent = merged = np.zeros(int(qualified.sum()), dtype=np.int32)
-                qualified = np.ones(int(qualified.sum()), dtype=bool)
-            track_id = np.zeros(labels.shape, dtype=np.int32)
-            track_id[tt, yy, xx] = obj_track[gid]
-            processed = track_id > 0
-            if mode == "monitoring":
-                processed = np.concatenate(([False], qualified))[track_id]
-            processed = processed.reshape(shape)
-            ds["track_id"] = (order, track_id.reshape(shape))
-        ds["label"] = (order, labels.reshape(shape))
+    if recipe.has_track:
+        ds["track_id"] = (order, maps.track_id.reshape(shape))
+    if recipe.has_segment:
+        ds["label"] = (order, maps.label.reshape(shape))
         area_attrs = {"units": unit, "long_name": "summed cell measure of the patch"}
         area_attrs.update(bounds or {})     # inputs a monitoring calibration checks
         ds["object_time"] = (OBJECT_DIM, times[table.day])
@@ -816,7 +1012,7 @@ def _assemble(mask, recipe, mode, provenance, source, field, labels, weights, un
         ds["object_track"] = (OBJECT_DIM, obj_track)
         ds["object_area"] = (OBJECT_DIM, table.area, area_attrs)
         ds["object_cells"] = (OBJECT_DIM, table.cells.astype(np.int64))
-        set_coordinate_vars(ds, g, geometry, table, weights, clat, clon, (yy, xx, gid))
+        set_coordinate_vars(ds, g, geometry, columns)
         if summary is not None:
             m = summary["start"].size
             ds["track_number"] = (TRACK_DIM, np.arange(1, m + 1, dtype=np.int32))
@@ -836,9 +1032,9 @@ def _assemble(mask, recipe, mode, provenance, source, field, labels, weights, un
             ds["track_qualified"] = (TRACK_DIM, np.asarray(qualified, bool))
             ds["track_parent"] = (TRACK_DIM, np.asarray(parent, np.int32))
             ds["track_merged_into"] = (TRACK_DIM, np.asarray(merged, np.int32))
-    ds["processed_mask"] = (order, processed)
-    ds["added"] = (order, processed & ~source)
-    ds["removed"] = (order, source & ~processed)
+    ds["processed_mask"] = (order, maps.processed.reshape(shape))
+    ds["added"] = (order, maps.added.reshape(shape))
+    ds["removed"] = (order, maps.removed.reshape(shape))
     if provenance is None:
         provenance = Provenance.new(parents=(mask.provenance.run_id,), steps=(ProcessingStep(
             name="build_objects", params=(("analysis_mode", mode),
